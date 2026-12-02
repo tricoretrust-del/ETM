@@ -87,6 +87,8 @@ def money_of(c, ev):
 def run(db_path, log=print):
     """세 사례를 처리하고 [(사례, 항목, 기대, 실제, 통과)]를 돌려준다."""
     Path(db_path).unlink(missing_ok=True)
+    if E.CLASSIFIER is None:          # 재현 시험은 API를 부르지 않는다(분류 후보 칸은 빈칸)
+        E.CLASSIFIER = lambda text, supplier, history: (None, "재현 시험: API 사용 안 함")
     c = E.connect(db_path)
     seed(c)
     checks = []

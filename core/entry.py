@@ -97,11 +97,11 @@ def item_row(c, code):
 
 
 def ensure_item(c, code, name):
-    """확정값에 처음 보는 부자재 코드가 오면 등록한다(재고 관리 안 함). 그 밖의 미등록 코드는 오류."""
+    """확정값에 처음 보는 부자재(SUB)·용역(CHG) 코드가 오면 등록한다(재고 관리 안 함). 그 밖의 미등록 코드는 오류."""
     if item_row(c, code):
         return
-    if code.startswith("SUB."):
-        c.execute("INSERT INTO item(code,name,type,base_unit) VALUES (?,?,'SUB','EA')", (code, name or code))
+    if code.startswith(("SUB.", "CHG.")):
+        c.execute("INSERT INTO item(code,name,type,base_unit) VALUES (?,?,?,'EA')", (code, name or code, code.split(".")[0]))
     else:
         raise ValueError(f"기준정보에 없는 품목 코드: {code}")
 
@@ -246,7 +246,39 @@ def propose(c, raw):
         p[f"원문품목{i}"] = it["원문"] or it["품명"]
         p[f"품목{i}"], p[f"수량{i}"], p[f"단위{i}"] = code, it["수량"], it["단위"]
         p[f"단가{i}"] = last_price(c, counter, code) if code and counter else None
+        if kind == "매입" and not code:          # 처음 보는 품목: 분류 후보만 API로 채운다(계정은 채우지 않는다)
+            cls = classify(c, p[f"원문품목{i}"], party)
+            p[f"분류{i}"], p[f"분류근거{i}"] = cls
+    if kind == "매입":
+        p.setdefault("용도", None)              # 계정 판단에 필요하면 "어디에 쓰는 물품인가요?"를 묻는다
+        p.setdefault("계정", None)
     return p
+
+
+CLASSIFIER = None      # 시험에서 바꿔 끼운다. None이면 API(core.api01) 사용, ETM_NO_API=1이면 쓰지 않는다
+
+
+def classify(c, text, supplier):
+    """처음 보는 품목의 분류 후보(SUB 부자재 / CHG 용역·서비스 / MAT 원자재). 근거가 없거나 API가 실패하면 빈칸."""
+    import os
+    if os.environ.get("ETM_NO_API") and CLASSIFIER is None:
+        return None, None
+    history = []
+    for (x,) in c.execute("SELECT confirmed FROM doc WHERE status='확정' AND confirmed IS NOT NULL ORDER BY id"):
+        v = json.loads(x)
+        for i in lines_of(v):
+            code = v.get(f"품목{i}") or ""
+            if code.split(".")[0] in ("SUB", "CHG", "MAT"):
+                history.append({"공급자": v.get("지급상대"), "원문": v.get(f"원문품목{i}"), "사용목적": v.get("용도"),
+                                "정답": {"분류": code.split(".")[0], "계정": None}})
+    fn = CLASSIFIER
+    if fn is None:
+        from .api01 import ask_classify as fn
+    try:
+        k, why = fn(text, supplier, history)
+    except Exception as e:
+        return None, f"분류 후보 실패: {type(e).__name__}"
+    return (k if k in ("SUB", "CHG", "MAT") else None), why
 
 
 def last_price(c, party, code):
@@ -319,7 +351,26 @@ def apply_changes(c, base, changes):
             final[f"단가{i}"] = last_price(c, cp, code) if code and cp else None
     if final.get("거래종류") == "출하":
         ask_public(final)
+    if final.get("거래종류") == "매입" and not final.get("계정") and final.get("용도"):
+        final["계정후보"] = account_case(c, final)
     return final
+
+
+def account_case(c, v):
+    """계정 후보: 같은 품목 + 같은 실제 용도로 사용자가 확정한 계정. 공급자만 같다는 이유로는 가져오지 않는다."""
+    mine = {v.get(f"품목{i}") or item_code_for(v, i) for i in lines_of(v)}
+    for (x,) in c.execute("SELECT confirmed FROM doc WHERE status='확정' AND confirmed IS NOT NULL ORDER BY id DESC"):
+        u = json.loads(x)
+        if u.get("거래종류") == "매입" and u.get("계정") and u.get("용도") == v.get("용도") and \
+                mine & {u.get(f"품목{i}") for i in lines_of(u)}:
+            return u["계정"]
+    return None
+
+
+def item_code_for(v, i):
+    """품목 코드가 비어 있고 분류가 확정되면 분류 + 품명으로 코드를 만든다(예: SUB.벽시계)."""
+    name = (v.get(f"품명{i}") or v.get(f"원문품목{i}") or "").strip()
+    return f"{v[f'분류{i}']}.{name[:30]}" if v.get(f"분류{i}") in ("SUB", "CHG") and name else None
 
 
 def table(c, key, changes=None):
@@ -332,7 +383,8 @@ def table(c, key, changes=None):
     rows = [("칸", "원문값", "제안값", "확정값")]
     for k in keys:
         mark = "*" if final.get(k) != d["proposal"].get(k) else ("!" if k in missing else "")
-        rows.append((mark + k, show(_raw_for(d["raw"], k)), show(d["proposal"].get(k)), show(final.get(k))))
+        label = k + (" — 어디에 쓰는 물품인가요?" if k == "용도" and not final.get(k) else "")
+        rows.append((mark + label, show(_raw_for(d["raw"], k)), show(d["proposal"].get(k)), show(final.get(k))))
     w = [max(len(r[i]) for r in rows) for i in range(3)]
     out = [f"증빙 {key} · {d['source']} · {d['status']}" + (f" ({d['hold']})" if d["hold"] else "")]
     out += [" | ".join(r[i].ljust(w[i]) if i < 3 else r[i] for i in range(4)) for r in rows]
@@ -354,7 +406,11 @@ def missing_keys(v):
         return ["거래종류"]
     miss = [k for k in REQUIRED[kind] if not v.get(k)]
     for i in lines_of(v):
-        miss += [f"{k}{i}" for k in ("품목", "수량") if v.get(f"{k}{i}") in (None, "")]
+        if v.get(f"품목{i}") in (None, "") and item_code_for(v, i):
+            pass                               # 분류 + 품명으로 코드를 만든다
+        elif v.get(f"품목{i}") in (None, ""):
+            miss.append(f"품목{i}")
+        miss += [f"수량{i}"] if v.get(f"수량{i}") in (None, "") else []
         if kind == "매입" and v.get(f"단가{i}") is None and v.get("결제금액") is None:
             miss.append(f"단가{i}")
     if not list(lines_of(v)):
@@ -381,6 +437,9 @@ def confirm(c, key, changes=None, link_event=None, hold=None):
         final = apply_changes(c, d["confirmed"] or d["proposal"], changes)
         if final.get("거래종류") == "생산":
             snap_recipe(c, final)
+        for i in lines_of(final):              # 분류 + 품명으로 만든 품목 코드를 확정값에 남긴다
+            if not final.get(f"품목{i}") and item_code_for(final, i):
+                final[f"품목{i}"] = item_code_for(final, i)
         miss = missing_keys(final)
         c.execute("UPDATE doc SET confirmed=? WHERE id=?", (json.dumps(final, ensure_ascii=False), d["id"]))
         if miss:
@@ -400,7 +459,8 @@ def confirm(c, key, changes=None, link_event=None, hold=None):
         if wait:
             rep["확인 대기"] = wait
         for i in lines_of(final):      # DEX가 판독한 원문 품명도 기억한다(다음 판독에 같은 표기로 나온다)
-            remember_alias(c, final[f"품목{i}"], d["proposal"].get(f"원문품목{i}"), counterparty(final))
+            remember_alias(c, final.get(f"품목{i}") or item_code_for(final, i), d["proposal"].get(f"원문품목{i}"),
+                           counterparty(final))
         c.execute("UPDATE doc SET status='확정', hold_reason=NULL, event_id=? WHERE id=?", (ev, d["id"]))
         return {"status": "확정", "event_id": ev, **rep}
 
@@ -508,7 +568,8 @@ def desired(c, v, site, ev=None):
     moves, money, settle = [], [], None
     kind, cp = v["거래종류"], party_id(c, counterparty(v), "지급상대" if v["거래종류"] == "매입" else "채무자")
     for i in lines_of(v):
-        code, qty, unit, price = v[f"품목{i}"], float(v[f"수량{i}"]), v.get(f"단위{i}"), v.get(f"단가{i}")
+        code = v.get(f"품목{i}") or item_code_for(v, i)
+        qty, unit, price = float(v[f"수량{i}"]), v.get(f"단위{i}"), v.get(f"단가{i}")
         ensure_item(c, code, v.get(f"원문품목{i}"))
         remember_alias(c, code, v.get(f"원문품목{i}"), counterparty(v))
         typ = item_row(c, code)[2]

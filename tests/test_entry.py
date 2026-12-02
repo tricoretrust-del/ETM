@@ -8,8 +8,12 @@ from core import entry as E
 from core import entry_demo as D
 
 
+STUB = lambda text, supplier, history: (None, "시험: API 사용 안 함")
+
+
 class Entry(unittest.TestCase):
     def setUp(self):
+        E.CLASSIFIER = STUB
         self.db = os.path.join(tempfile.mkdtemp(), "t.db")
 
     def test_three_cases_pass(self):
@@ -119,6 +123,31 @@ class Entry(unittest.TestCase):
         r = Q.month_bill(c, "2026-11", "반석건업")
         self.assertEqual(list(r["tree"]["수지씨엔에스"]), ["평택시 송탄로 170 (롯데캐슬아파트)"])
         self.assertEqual(r["same_site_candidates"], [])
+
+    def test_classification_candidate_and_account_by_item_and_use(self):
+        seen = []
+        E.CLASSIFIER = lambda text, supplier, history: (seen.append(text) or "SUB", "시험용 분류")
+        try:
+            c = E.connect(self.db)
+            D.seed(c)
+            with c:
+                E.receive(c, "w1", D.DEX["DEX 2026.11.16#1"])
+            p = E._doc(c, "w1")["proposal"]
+            self.assertEqual((p["분류1"], p["계정"], p["용도"]), ("SUB", None, None))   # 계정은 API로 채우지 않는다
+            r = E.confirm(c, "w1", {"품명1": "벽시계", "수량1": 2, "단위1": "EA", "결제금액": 44240, "부가세": "포함",
+                                     "용도": "생산라인 시간 확인용", "계정": "복리후생"})
+            self.assertEqual(r["status"], "확정")
+            self.assertEqual(c.execute("SELECT type FROM item WHERE code='SUB.벽시계'").fetchone()[0], "SUB")
+            # 다음 거래: 같은 품목이라도 용도를 모르면 계정을 채우지 않고, 같은 용도를 답하면 그 확정 계정을 후보로
+            with c:
+                E.receive(c, "w2", D.DEX["DEX 2026.11.16#1"].replace("1727189869", "X-2"))
+            p2 = E._doc(c, "w2")["proposal"]
+            self.assertEqual((p2["품목1"], p2["계정"]), ("SUB.벽시계", None))
+            self.assertIsNone(E.apply_changes(c, p2, {}).get("계정후보"))
+            self.assertEqual(E.apply_changes(c, p2, {"용도": "생산라인 시간 확인용"})["계정후보"], "복리후생")
+            self.assertIsNone(E.apply_changes(c, p2, {"용도": "사무실 장식"})["계정후보"])
+        finally:
+            E.CLASSIFIER = STUB
 
 
 if __name__ == "__main__":

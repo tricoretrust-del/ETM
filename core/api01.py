@@ -63,6 +63,12 @@ def ask_api(case, history, accounts, model=MODEL):
     return out
 
 
+def ask_classify(text, supplier, history, model=MODEL):
+    """확인표 연결용: 분류 후보와 근거만 돌려준다(계정 후보는 쓰지 않는다)."""
+    out = ask_api({"공급자": supplier, "원문": text, "사용목적": None}, history, [], model)
+    return out.get("분류"), out.get("근거")
+
+
 def score(pred, truth):
     """칸 하나: 맞음 / 틀림(수정) / 빈칸(입력)."""
     if pred in (None, "", "보류"):
