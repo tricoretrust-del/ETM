@@ -114,13 +114,45 @@ def find_item(c, raw, supplier=None):
     return None
 
 
+COLOR = {"그레이": "GRY", "회색": "GRY", "블랙": "BLK", "흑색": "BLK", "검정": "BLK", "화이트": "WHT", "백색": "WHT",
+         "아이보리": "IVR", "브라운": "BRN", "갈색": "BRN", "오렌지": "ORG", "레드": "RED", "적색": "RED"}
+
+
+def spec_item(c, text):
+    """고객 표현의 제품명 → 제품 SKU 후보. 종류·크기·두께·투수/보통·색이 모두 읽히고 그 SKU가 있을 때만 제안한다.
+    예: '인조화강블록(투수) 그레이 200*200*80T' → P.PV.228P.GRY, '인터로킹블록 200*100*80T 레드(보통)' → P.ILP.I80N.RED"""
+    t = text or ""
+    color = next((v for k, v in COLOR.items() if k in t), None)
+    th = re.search(r"\*\s*(60|80)\s*T", t, re.I)
+    perm = "P" if "투수" in t else ("N" if "보통" in t else None)
+    if not (color and th and perm):
+        return None
+    if re.search(r"인터로킹|소형고압", t):
+        code = f"P.ILP.I{th.group(1)}{perm}.{color}"
+    elif re.search(r"인조화강|지오프리미엄", t):
+        size = "2" if re.search(r"200\s*\*\s*200", t) else ("1" if re.search(r"(100\s*\*\s*200|200\s*\*\s*100)", t) else None)
+        if not size:
+            return None
+        code = f"P.PV.{size}2{th.group(1)[0]}{perm}.{color}"
+    else:
+        return None
+    return code if item_row(c, code) else None
+
+
+def bill_of(c, demand):
+    """수요처(사업)의 채무자: 지난 출하에서 그 사업이 한 채무자 밑에만 있으면 제안한다."""
+    rows = c.execute("SELECT DISTINCT p.name FROM project pj JOIN party p ON p.id=pj.bill_party_id WHERE pj.name=?",
+                     (demand,)).fetchall()
+    return rows[0][0] if len(rows) == 1 else None
+
+
 # -- 1. 받기: DEX v0.3 결과 → 원문값 · 제안값 ------------------------------------------
 ITEM_RE = re.compile(r"^(?P<name>.*?)\s*(?P<qty>\d[\d,]*(?:\.\d+)?)\s*(?P<unit>톤백|톤|TON|m2|M2|㎡|m3|M3|EA|개|포|BAG|Bag)?"
                      r"(?:\s*\(\d+P\))?$")
 
 
 def parse_item(seg):
-    left, _, right = seg.partition(" → ")
+    left, _, right = (x.strip() for x in seg.partition("→"))
     text = right or left
     m = ITEM_RE.match(text.strip())
     if m and m.group("unit"):
@@ -179,8 +211,8 @@ def propose(c, raw):
             p["지급예정일"] = p["업무일"]
         counter = p["지급상대"]
     elif kind == "출하":
-        p["청구상대"] = norm_party(raw.get("청구")) or None
         p["수요처"] = party
+        p["청구상대"] = norm_party(raw.get("청구")) or bill_of(c, party)
         p["현장"], p["현장담당"] = raw.get("현장"), raw.get("현장담당")
         p["송장팔레트"] = raw.get("송장팔레트") or (float(raw["팔레트"]) if str(raw.get("팔레트", "")).isdigit() else None)
         p["KPP실출하"] = None                      # 송장의 팔레트 수는 포장 예상. 상차 후 실수량으로 확인
@@ -190,6 +222,8 @@ def propose(c, raw):
         counter = party
     for i, it in enumerate(raw.get("품목들", []), 1):
         code = find_item(c, it["품명"], party) or find_item(c, it["원문"], party)
+        if not code and kind == "출하":
+            code = spec_item(c, it["원문"] or it["품명"])
         p[f"원문품목{i}"] = it["원문"] or it["품명"]
         p[f"품목{i}"], p[f"수량{i}"], p[f"단위{i}"] = code, it["수량"], it["단위"]
         p[f"단가{i}"] = last_price(c, counter, code) if code and counter else None
