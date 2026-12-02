@@ -226,11 +226,17 @@ def run_overlap(db_path, log=print):
         W.load_recipe(c, rcp["values"], source=rcp["source"])
         raw, prop = W.parse_workday(day["values"])
         E.receive(c, "작업일보 G26.08.13", None, "작업일보", prop, raw)
-    r = E.confirm(c, "작업일보 G26.08.13")
+    log(E.table(c, "작업일보 G26.08.13"))
+    r0 = E.confirm(c, "작업일보 G26.08.13")                           # 확인 전: 자동 연결하지 않는다
+    linked0 = c.execute("SELECT COUNT(*) FROM covered WHERE state='연결'").fetchone()[0]
+    r = E.confirm(c, "작업일보 G26.08.13", {"연결1": "연결"})          # 미리 채운 후보(4.생산매입!588 · 530㎡) 승인
     log(E.detail(c, r["event_id"]))
     st = lambda code: c.execute("SELECT COALESCE(SUM(CASE WHEN to_loc='factory' THEN base_qty ELSE -base_qty END),0)"
                                 " FROM move WHERE item_code=?", (code,)).fetchone()[0]
     cov = {code: st_ for code, st_ in c.execute("SELECT item_code, state FROM covered WHERE event_id=?", (r["event_id"],))}
+    ok("확인 전: 자동 연결 0·추가 반영 0·확인 대기(완제품 1 + 원자재 4)", (0, 0, 5),
+       (linked0, r0["moves_added"], len(r0.get("확인 대기", []))))
+    ok("확인표에 미리 채운 연결 후보", "4.생산매입!588 · 530㎡", E._doc(c, "작업일보 G26.08.13")["proposal"].get("연결후보1"))
     ok("완제품 226N 재고(시트 530 + 작업일보 추가 0)", 530.0, st("P.PV.226N.GRY"))
     ok("작업일보 완제품 추가 이동", 0, c.execute("SELECT COUNT(*) FROM move WHERE event_id=? AND to_loc='factory'",
                                            (r["event_id"],)).fetchone()[0])
@@ -297,6 +303,26 @@ def run_repeat(db_path, log=print):
     ok("A 원자재 차감(한 번)", (-9680.0, -6120.0), (st(c, "MAT.CEM.OPC"), st(c, "MAT.AGG.SIL4")))
     r = E.confirm(c, "작업일보")
     ok("A 다시 확정 추가 반영", 0, r["moves_added"] + r["covers_added"])
+    c.close()
+
+    # C. 시트 1줄·작업일보 1줄, 날짜·SKU·수량이 같지만 실제로는 별도 생산
+    one = {k: x for k, x in two.items() if not k.endswith("2") or k.startswith(("배합", "MIX", "큐빙"))}
+    Path(db_path + ".c").unlink(missing_ok=True)
+    c = E.connect(db_path + ".c")
+    seed(c)
+    with c:
+        ev = c.execute("INSERT INTO event(date,kind,source) VALUES ('2026-08-13','생산','4.생산매입!588')").lastrowid
+        c.execute("INSERT INTO move(event_id,item_code,qty,unit,base_qty,from_loc,to_loc) VALUES"
+                  " (?,'P.PV.226N.GRY',530,'',530,'production','factory')", (ev,))
+        W.load_recipe(c, rcp["values"], source=rcp["source"])
+        E.receive(c, "작업일보", None, "작업일보", one, raw)
+    r = E.confirm(c, "작업일보")
+    ok("C 확인 전 자동 연결 0·추가 반영 0", (0, 0, 530.0),
+       (c.execute("SELECT COUNT(*) FROM covered WHERE state='연결'").fetchone()[0], r["moves_added"], st(c, "P.PV.226N.GRY")))
+    r = E.confirm(c, "작업일보", {"연결1": "별도"})
+    ok("C '별도' 확인 → 추가 생산 한 번", (1060.0, -9680.0), (st(c, "P.PV.226N.GRY"), st(c, "MAT.CEM.OPC")))
+    r = E.confirm(c, "작업일보")
+    ok("C 다시 확정 추가 반영", 0, r["moves_added"] + r["covers_added"])
     c.close()
 
     # B. 시트에도 2건(588·589행), 작업일보 2줄

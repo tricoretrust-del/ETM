@@ -262,6 +262,8 @@ def receive(c, doc_key, raw_text=None, source="DEX v0.3", values=None, raw_value
         return r[0]
     if values is not None:
         raw_v, prop = (raw_values if raw_values is not None else values), dict(values)
+        if prop.get("거래종류") == "생산":
+            prefill_candidates(c, prop)
         raw_text = raw_text or json.dumps(values, ensure_ascii=False)
     else:
         raw_v = parse_dex(raw_text)
@@ -395,6 +397,20 @@ def confirm(c, key, changes=None, link_event=None, hold=None):
         return {"status": "확정", "event_id": ev, **rep}
 
 
+def prefill_candidates(c, v, ev=None):
+    """생산: 같은 날 다른 출처의 같은 품목 생산을 '연결후보{줄}'로 미리 채운다. 자동 연결은 하지 않는다.
+    사용자는 확인표에서 연결{줄} = 연결(후보 승인) 또는 별도만 고르면 된다."""
+    for i in lines_of(v):
+        code = v.get(f"품목{i}")
+        if not code or not v.get("업무일"):
+            continue
+        found = other_source(c, "생산", v["업무일"], ev, code, "in")
+        if found:
+            unit = item_row(c, code)[3] if item_row(c, code) else ""
+            v[f"연결후보{i}"] = "; ".join(f"{src} · {q:g}{'㎡' if unit == 'M2' else unit}" for _, src, q in found)
+            v.setdefault(f"연결{i}", None)
+
+
 def recipe_on(c, mix, date):
     """그날 적용한 배합: 적용 시작일이 생산일 이전인 것 중 가장 늦은 것."""
     r = c.execute("SELECT MAX(valid_from) FROM recipe WHERE mix_code=? AND valid_from<=?", (mix, date)).fetchone()
@@ -520,8 +536,10 @@ def production(c, v, ev=None):
         bq = base_qty(c, code, qty, unit)
         # 같은 날 다른 출처(시트 4.생산매입)의 같은 품목 생산은 대조 후보다. 날짜·품목·수량만으로는 같은 생산이라고 단정하지 않는다
         found = [f for f in other_source(c, "생산", day, ev, code, "in") if f[0] not in used]
-        choice = v.get(f"연결{i}")          # 사용자 확인: 원천 행(예: '4.생산매입!588') 또는 '별도'
-        twins = [j for j in lines if v.get(f"품목{j}") == code and not v.get(f"연결{j}")]
+        choice = v.get(f"연결{i}")          # 사용자 확인: '연결'(미리 채운 후보 승인), 원천 행(예: '4.생산매입!588'), '별도'
+        if choice == "연결":
+            cand = [x.split(" · ")[0] for x in (v.get(f"연결후보{i}") or "").split("; ") if x]
+            choice = cand[0] if len(cand) == 1 else None
         if choice == "별도" or (not choice and not found):
             moves.append((code, qty, unit or "", bq, "production", "factory", "own"))
         elif choice:
@@ -533,14 +551,11 @@ def production(c, v, ev=None):
                 hold = True
                 covers.append((code, bq, hit[0][0] if hit else None, "확인 대기",
                                f"지정한 원천 {choice}: " + ("수량 다름" if hit else "후보에 없음")))
-        elif len(found) == 1 and len(twins) == 1 and abs((found[0][2] or 0) - bq) < 1e-6:
-            used.add(found[0][0])     # 같은 날 같은 품목이 양쪽에 하나씩만 있고 수량이 같다: 유일한 대응
-            covers.append((code, bq, found[0][0], "연결", f"{found[0][1]}에 이미 반영(유일 후보)"))
         else:
             hold = True
             covers.append((code, bq, found[0][0], "확인 대기",
-                           f"같은 날 같은 품목: 시트 {len(found)}건({', '.join(f'{f[1]} {f[2]:g}' for f in found)}) / "
-                           f"작업일보 {len(twins)}줄. 같은 생산인지 확인 필요(연결{i}=원천 행 또는 별도)"))
+                           f"같은 날 같은 품목 후보: {', '.join(f'{f[1]} {f[2]:g}' for f in found)}. "
+                           f"같은 생산인지 확인 필요(연결{i} = 연결 또는 별도)"))
     use = Counter()
     for i in lines_of(v, "배합", "MIX수"):
         n = float(v[f"MIX수{i}"])
