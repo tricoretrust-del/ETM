@@ -223,9 +223,12 @@ def propose(c, raw):
         p["부가세"] = "별도"
         p["지급상태"], p["결제수단"], p["결제금액"] = "미결", None, None
         p["지급예정일"] = month_end_next(p["업무일"]) if p["업무일"] else None
+        note(p, "지급예정일", "규칙: 거래월 다음 달 말")
         if p["지급상대"] in CARD_DEFAULT:
             p["결제수단"], p["지급상태"] = CARD_DEFAULT[p["지급상대"]]
             p["지급예정일"] = p["업무일"]
+            for k in ("결제수단", "지급상태", "지급예정일"):
+                note(p, k, f"{p['지급상대']} 구매 기본값(사용자 확정)")
         counter = p["지급상대"]
     elif kind == "출하":
         p["수요처"] = party
@@ -233,8 +236,14 @@ def propose(c, raw):
         p["현장"], p["현장담당"] = raw.get("현장"), raw.get("현장담당")
         p["송장팔레트"] = raw.get("송장팔레트") or (float(raw["팔레트"]) if str(raw.get("팔레트", "")).isdigit() else None)
         p["KPP실출하"] = None                      # 송장의 팔레트 수는 포장 예상. 상차 후 실수량으로 확인
+        if not raw.get("청구") and p["청구상대"]:
+            note(p, "청구상대", f"수요처 {party}의 지난 청구상대")
         p["청구예정일"] = month_end_next(p["업무일"]) if p["업무일"] else None
+        note(p, "청구예정일", "규칙: 거래월 다음 달 말")
         p["관급"] = last_answer(c, "관급", p["청구상대"])   # 관급 여부는 사용자에게 묻는다. 같은 청구상대의 지난 답이 있으면 미리 채운다
+        note(p, "KPP실출하", "상차 기록으로 확인한 개수만 적는다. 빈칸이면 기존 이동을 그대로 둔다")
+        if p["관급"]:
+            note(p, "관급", f"같은 청구상대({p['청구상대']})의 지난 확정 답")
         ask_public(p)
         counter = p["청구상대"]
     else:
@@ -245,10 +254,20 @@ def propose(c, raw):
             code = spec_item(c, it["원문"] or it["품명"])
         p[f"원문품목{i}"] = it["원문"] or it["품명"]
         p[f"품목{i}"], p[f"수량{i}"], p[f"단위{i}"] = code, it["수량"], it["단위"]
-        p[f"단가{i}"] = last_price(c, counter, code) if code and counter else None
+        if code:
+            hit = next((x for x in (it["품명"], it["원문"]) if find_item(c, x, party)), None)
+            note(p, f"품목{i}", (f"코드 그대로" if hit and hit.startswith(code) else f"별칭 '{hit}' ({party} 한정 또는 공통)")
+                 if hit else "규격 표기(종류·크기·두께·투수·색)로 찾음")
+        if code and counter:
+            p[f"단가{i}"], why = last_price(c, counter, code, p.get("업무일"), basis=True)
+            note(p, f"단가{i}", why)
+        else:
+            p[f"단가{i}"] = None
         if kind == "매입" and not code:          # 처음 보는 품목: 분류 후보만 API로 채운다(계정은 채우지 않는다)
             cls = classify(c, p[f"원문품목{i}"], party)
             p[f"분류{i}"], p[f"분류근거{i}"] = cls
+            if cls[0]:
+                note(p, f"분류{i}", "API 분류 후보: " + (cls[1] or ""))
     if kind == "매입":
         p.setdefault("용도", None)              # 계정 판단에 필요하면 "어디에 쓰는 물품인가요?"를 묻는다
         p.setdefault("계정", None)
@@ -281,15 +300,31 @@ def classify(c, text, supplier):
     return (k if k in ("SUB", "CHG", "MAT") else None), why
 
 
-def last_price(c, party, code):
-    """같은 상대·품목의 직전 확정 단가."""
-    r = c.execute("SELECT m.unit_price FROM money m JOIN event e ON e.id=m.event_id JOIN party p ON p.id=m.party_id"
-                  " WHERE p.name=? AND m.item_code=? AND m.price_state='확정' AND m.unit_price IS NOT NULL"
-                  " ORDER BY e.date DESC, m.id DESC LIMIT 1", (party, code)).fetchone()
-    return r[0] if r else None
+def last_price(c, party, code, until=None, basis=False):
+    """같은 상대·품목의 직전 확정 단가. until(거래일)이 있으면 그날 이전 거래만 본다(과거 거래에 나중 단가를 쓰지 않는다).
+    basis=True면 (단가, 근거 문장)."""
+    q = ("SELECT m.unit_price, e.date, e.id, e.no, e.source, b.price_vat_incl FROM money m JOIN event e ON e.id=m.event_id"
+         " JOIN party p ON p.id=m.party_id LEFT JOIN bill_spec b ON b.money_id=m.id"
+         " WHERE p.name=? AND m.item_code=? AND m.price_state='확정' AND m.unit_price IS NOT NULL")
+    args = [party, code]
+    if until:
+        q += " AND e.date<=?"
+        args.append(until)
+    r = c.execute(q + " ORDER BY e.date DESC, m.id DESC LIMIT 1", args).fetchone()
+    if not r:
+        return (None, f"{party}·{code}의 확정 단가 없음" + (f"({until} 이전)" if until else "")) if basis else None
+    price = r[5] if r[5] else r[0]           # 관급은 VAT 포함 단가로 제안한다
+    if not basis:
+        return price
+    return price, f"{r[1]} 거래 {r[2]}" + (f" (번호 {r[3]})" if r[3] else "") + f" · {r[4]}"
 
 
-def receive(c, doc_key, raw_text=None, source="DEX v0.3", values=None, raw_values=None):
+def note(v, key, why):
+    """제안값의 근거를 확인표에 함께 둔다(칸 이름 → 문장). 확정값 계산에는 쓰지 않는다."""
+    v.setdefault("_근거", {})[key] = why
+
+
+def receive(c, doc_key, raw_text=None, source="DEX v0.3", values=None, raw_values=None, event_id=None):
     """증빙을 받는다. 같은 doc_key가 이미 있으면 그대로 둔다(재처리해도 새 증빙을 만들지 않음).
     values: 직접입력·시트 행처럼 이미 칸으로 된 값(원문값 = 제안값)."""
     r = c.execute("SELECT id FROM doc WHERE doc_key=?", (doc_key,)).fetchone()
@@ -300,15 +335,20 @@ def receive(c, doc_key, raw_text=None, source="DEX v0.3", values=None, raw_value
         if prop.get("거래종류") == "생산":
             prefill_candidates(c, prop)
         if prop.get("거래종류") == "출하":
-            prop.setdefault("관급", last_answer(c, "관급", prop.get("청구상대")))
+            if prop.get("관급") is None and last_answer(c, "관급", prop.get("청구상대")):
+                prop["관급"] = last_answer(c, "관급", prop.get("청구상대"))
+                note(prop, "관급", f"같은 청구상대({prop['청구상대']})의 지난 확정 답")
+            prop.setdefault("KPP실출하", None)
+            note(prop, "KPP실출하", prop.get("_근거", {}).get("KPP실출하")
+                 or "상차 기록으로 확인한 개수만 적는다. 빈칸이면 기존 이동을 그대로 둔다")
             ask_public(prop)
         raw_text = raw_text or json.dumps(values, ensure_ascii=False)
     else:
         raw_v = parse_dex(raw_text)
         prop = propose(c, raw_v)
-    return c.execute("INSERT INTO doc(doc_key,source,raw,raw_values,proposal) VALUES (?,?,?,?,?)",
+    return c.execute("INSERT INTO doc(doc_key,source,raw,raw_values,proposal,event_id) VALUES (?,?,?,?,?,?)",
                      (doc_key, source, raw_text, json.dumps(raw_v, ensure_ascii=False),
-                      json.dumps(prop, ensure_ascii=False))).lastrowid
+                      json.dumps(prop, ensure_ascii=False), event_id)).lastrowid
 
 
 # -- 2. 확인표 ----------------------------------------------------------------------
@@ -348,11 +388,15 @@ def apply_changes(c, base, changes):
         code = final.get(f"품목{i}")
         if f"품목{i}" in (changes or {}) and code != base.get(f"품목{i}") and f"단가{i}" not in changes:
             cp = counterparty(final) if final.get("거래종류") in REQUIRED else None
-            final[f"단가{i}"] = last_price(c, cp, code) if code and cp else None
+            final[f"단가{i}"], why = last_price(c, cp, code, final.get("업무일"), basis=True) if code and cp else (None, None)
+            final.setdefault("_근거", {})
+            final["_근거"] = {**final["_근거"], f"단가{i}": why}
     if final.get("거래종류") == "출하":
         ask_public(final)
     if final.get("거래종류") == "매입" and not final.get("계정") and final.get("용도"):
         final["계정후보"] = account_case(c, final)
+        if final["계정후보"]:
+            note(final, "계정후보", f"같은 품목 + 같은 용도({final['용도']})로 확정한 계정")
     return final
 
 
@@ -373,24 +417,181 @@ def item_code_for(v, i):
     return f"{v[f'분류{i}']}.{name[:30]}" if v.get(f"분류{i}") in ("SUB", "CHG") and name else None
 
 
-def table(c, key, changes=None):
-    """확인표: 칸 | 원문값 | 제안값 | 확정값. 바꾼 칸은 *, 비어 있는 핵심값은 ! 로 표시한다."""
+def show(v):
+    return "" if v is None else (f"{v:,.0f}" if isinstance(v, float) and v.is_integer() and abs(v) >= 1000 else str(v))
+
+
+def sheet(c, key, changes=None):
+    """확인표 내용(화면·명령줄 공용): 칸마다 원문값 · 제안값 · 제안 근거 · 확정값, 같은 거래 후보, 수행한 대조."""
     d = _doc(c, key)
     final = apply_changes(c, d["confirmed"] or d["proposal"], changes)
     keys = list(dict.fromkeys(list(d["proposal"]) + list(final) + [k for k in d["raw"].get("칸", {}) if k not in final]))
-    show = lambda v: "" if v is None else (f"{v:,.0f}" if isinstance(v, float) and v.is_integer() and abs(v) >= 1000 else str(v))
+    keys = [k for k in keys if not k.startswith("_")]
+    why = {**d["proposal"].get("_근거", {}), **final.get("_근거", {})}
+    ev = d["event_id"] or (find_event(c, final) if final.get("거래종류") in REQUIRED else None)
+    if final.get("거래종류") == "출하" and final.get("KPP실출하") in (None, "") and ev:
+        n = c.execute("SELECT SUM(qty) FROM move WHERE event_id=? AND item_code='PLT.KPP'", (ev,)).fetchone()[0]
+        if n:
+            src = c.execute("SELECT source FROM event WHERE id=?", (ev,)).fetchone()[0]
+            why["KPP실출하"] = f"기존 이동 {n:g}개({kpp_state(c, ev)[1] or src}) — 빈칸이면 그대로 둔다"
     missing = set(missing_keys(final))
-    rows = [("칸", "원문값", "제안값", "확정값")]
+    rows = []
     for k in keys:
         mark = "*" if final.get(k) != d["proposal"].get(k) else ("!" if k in missing else "")
-        label = k + (" — 어디에 쓰는 물품인가요?" if k == "용도" and not final.get(k) else "")
-        rows.append((mark + label, show(_raw_for(d["raw"], k)), show(d["proposal"].get(k)), show(final.get(k))))
+        rows.append({"칸": k, "표시": mark, "질문": "어디에 쓰는 물품인가요?" if k == "용도" and not final.get(k) else "",
+                     "원문값": _raw_for(d["raw"], k), "제안값": d["proposal"].get(k), "근거": why.get(k),
+                     "확정값": final.get(k)})
+    return {"doc": d, "final": final, "rows": rows, "missing": sorted(missing),
+            "same": dup_candidates(c, final, d["id"], d["event_id"]), "checks": checks(c, d, final, ev)}
+
+
+def table(c, key, changes=None):
+    """확인표: 칸 | 원문값 | 제안값 | 확정값. 바꾼 칸은 *, 비어 있는 핵심값은 ! 로 표시한다."""
+    t = sheet(c, key, changes)
+    d = t["doc"]
+    rows = [("칸", "원문값", "제안값", "확정값")]
+    for r in t["rows"]:
+        rows.append((r["표시"] + r["칸"] + (f" — {r['질문']}" if r["질문"] else ""), show(r["원문값"]), show(r["제안값"]),
+                     show(r["확정값"]) + (f"   ← {r['근거']}" if r["근거"] else "")))
     w = [max(len(r[i]) for r in rows) for i in range(3)]
     out = [f"증빙 {key} · {d['source']} · {d['status']}" + (f" ({d['hold']})" if d["hold"] else "")]
     out += [" | ".join(r[i].ljust(w[i]) if i < 3 else r[i] for i in range(4)) for r in rows]
-    if missing:
-        out.append("핵심값 미확정 → 장부 반영 보류: " + ", ".join(sorted(missing)))
+    for ev, why in t["same"]:
+        out.append(f"같은 거래 후보: 거래 {ev} — {why}")
+    if t["missing"]:
+        out.append("핵심값 미확정 → 장부 반영 보류: " + ", ".join(t["missing"]))
     return "\n".join(out)
+
+
+def dup_candidates(c, v, doc_id=None, linked=None):
+    """저장 전에 보여 줄 같은 거래 후보: (거래 번호, 근거). 같은 종류·상대·번호면 같은 거래,
+    번호가 다르거나 없어도 같은 날·상대·품목·수량이면 후보로만 알린다(별도 배차일 수 있음)."""
+    kind = v.get("거래종류")
+    if kind not in REQUIRED:
+        return []
+    out = []
+    if linked:
+        out.append((linked, "이 확인표는 이 거래의 정정용으로 열렸습니다"))
+    ev = find_event(c, v)
+    if ev and ev != linked:
+        src = c.execute("SELECT source FROM event WHERE id=?", (ev,)).fetchone()[0]
+        out.append((ev, f"같은 종류·상대·번호({v.get('전표번호')}) — 저장하면 이 거래에 증빙으로 연결, 바뀐 줄만 반영 · 출처 {src}"))
+    if kind == "생산" or not v.get("업무일"):
+        return out
+    seen = {e for e, _ in out}
+    for i in lines_of(v):
+        code, qty = v.get(f"품목{i}"), v.get(f"수량{i}")
+        if not code or qty in (None, ""):
+            continue
+        for e, no, src in c.execute(
+                "SELECT DISTINCT e.id, e.no, e.source FROM event e JOIN party p ON p.id=e.party_id JOIN money m ON m.event_id=e.id"
+                " WHERE e.kind=? AND e.date=? AND p.name=? AND m.item_code=? AND ABS(m.qty-?)<1e-6",
+                (kind, v["업무일"], counterparty(v), code, float(qty))):
+            if e not in seen:
+                seen.add(e)
+                out.append((e, f"같은 날·상대·품목·수량({code} {float(qty):g}), 번호 {no or '없음'} — 별도 배차인지 확인 · 출처 {src}"))
+    return out
+
+
+def checks(c, d, v, ev):
+    """확인표에서 ETM이 수행한 대조와 수행하지 않은(확인되지 않은) 항목."""
+    kind = v.get("거래종류")
+    out = []
+    if v.get("전표번호"):
+        out.append(("같은 전표 검색(종류·상대·번호)", f"거래 {ev}와 같음" if ev else "없음 → 새 거래"))
+    else:
+        out.append(("같은 전표 검색", "번호 없음 → 확인 안 됨(같은 날·품목·수량 후보만 봄)"))
+    for i in lines_of(v):
+        if kind in ("매입", "출하") and v.get(f"품목{i}"):
+            out.append((f"단가{i} 후보", (v.get("_근거") or {}).get(f"단가{i}") or d["proposal"].get("_근거", {}).get(f"단가{i}")
+                        or "후보 없음 → 사용자 입력"))
+    if kind == "생산":
+        out.append(("시트 생산 기록(같은 날·품목)", "연결 후보를 칸에 채움 — 연결/별도는 사용자 선택"))
+    if kind == "출하":
+        out.append(("KPP 실출하", "상차 기록과 연결 안 됨 → 확인 대기" if v.get("KPP실출하") in (None, "") else "사용자 입력값"))
+        if v.get("관급") == "예":
+            out.append(("관급 주문 증빙", f"{v['주문증빙']}" if v.get("주문증빙") else "없음 → 청구 명세 확인 대기"))
+    out.append(("시트 원장과 수량·금액 대조", "수행 안 함 — 확인되지 않음(월 정산 조회에서 시트와 비교)"))
+    return out
+
+
+def kpp_state(c, ev):
+    """출하의 KPP 팔레트: (개수, 상태 문장). 확인표에서 실출하를 적은 적이 있으면 확인, 없으면 출처의 값."""
+    n = c.execute("SELECT SUM(qty) FROM move WHERE event_id=? AND item_code='PLT.KPP'", (ev,)).fetchone()[0]
+    said = [json.loads(x).get("KPP실출하") for (x,) in c.execute(
+        "SELECT confirmed FROM doc WHERE event_id=? AND status='확정' AND confirmed IS NOT NULL ORDER BY id", (ev,))]
+    said = [x for x in said if x not in (None, "")]
+    if said:
+        return n or 0, "실출하 확인"
+    if n:
+        src = c.execute("SELECT source FROM event WHERE id=?", (ev,)).fetchone()[0]
+        return n, ("시트 이관값" if "!" in (src or "") else f"{src} 값") + " · 실출하 확인 대기"
+    return 0, None
+
+
+def event_values(c, ev):
+    """정정용 확인표 값: 거래에 연결된 마지막 확정값. 확인표를 거치지 않은 거래(시트 이관)는 장부 기록에서 다시 만든다."""
+    v = _event_values(c, ev, -1)
+    if v:
+        v.pop("_근거", None)
+        return v, {}
+    kind, date, no, party, site, source = c.execute(
+        "SELECT e.kind, e.date, e.no, p.name, e.site_id, e.source FROM event e LEFT JOIN party p ON p.id=e.party_id"
+        " WHERE e.id=?", (ev,)).fetchone()
+    src = f"거래 {ev} 기록({source})"
+    v, why = {"거래종류": kind, "업무일": date, "전표번호": no}, {}
+    if kind not in ("매입", "출하"):
+        raise ValueError(f"{kind} 거래는 정정 확인표를 아직 만들지 않습니다")
+    units = {code: u for code, u in c.execute("SELECT item_code, unit FROM move WHERE event_id=? AND unit<>''", (ev,))}
+    if kind == "출하":
+        b, pj, s, ct = c.execute("SELECT pb.name, pj.name, s.name, s.contact FROM site s JOIN project pj ON pj.id=s.project_id"
+                                 " JOIN party pb ON pb.id=pj.bill_party_id WHERE s.id=?", (site,)).fetchone()
+        v.update({"청구상대": party or b, "수요처": pj, "현장": s, "현장담당": ct})
+    else:
+        v.update({"지급상대": party, "부가세": "별도"})
+    lines = c.execute("SELECT m.id, m.item_code, m.qty, m.unit_price, m.price_state, m.due, m.method, m.vat, b.price_vat_incl, b.trim,"
+                      " b.g2b_id, b.basis, (SELECT COUNT(*) FROM settle x WHERE x.money_id=m.id AND NOT x.cancelled)"
+                      " FROM money m LEFT JOIN bill_spec b ON b.money_id=m.id WHERE m.event_id=? ORDER BY m.id", (ev,)).fetchall()
+    public = any(r[11] is not None for r in lines)
+    for i, (mid, code, qty, price, st, due, method, vat, pvi, trim, g2b, basis, paid) in enumerate(lines, 1):
+        v[f"품목{i}"], v[f"수량{i}"], v[f"단위{i}"] = code, qty, units.get(code) or item_row(c, code)[3]
+        v[f"단가{i}"] = (pvi if public else price) if st == "확정" else None
+        if public:
+            v[f"청구트림{i}"], v[f"식별번호{i}"] = trim, g2b
+        if kind == "출하":
+            v["청구예정일"] = due
+        else:
+            v["지급예정일"], v["결제수단"] = due, method
+            v["지급상태"] = "완료" if paid else "미결"
+            if not vat:
+                v["부가세"] = "포함"
+    for (code, qty, unit) in c.execute(           # 돈 줄이 없는 재고 이동(KPP 팔레트 제외)
+            "SELECT item_code, qty, unit FROM move WHERE event_id=? AND item_code<>'PLT.KPP' AND item_code NOT IN"
+            " (SELECT item_code FROM money WHERE event_id=? AND item_code IS NOT NULL)", (ev, ev)).fetchall():
+        i = len(list(lines_of(v))) + 1
+        v[f"품목{i}"], v[f"수량{i}"], v[f"단위{i}"], v[f"단가{i}"] = code, qty, unit or item_row(c, code)[3], None
+    for k in list(v):
+        why[k] = src
+    if kind == "출하":
+        v["관급"] = "예" if public else last_answer(c, "관급", v["청구상대"])
+        if public:
+            why["관급"] = "이관 기록의 청구 명세: " + next(r[11] for r in lines if r[11] is not None)
+        elif v["관급"]:
+            why["관급"] = f"같은 청구상대({v['청구상대']})의 지난 확정 답"
+        v["KPP실출하"] = None
+        if public:
+            v.setdefault("주문증빙", None)
+    return v, why
+
+
+def drop_empty_lines(v):
+    """직접입력에서 채우지 않은 마지막 품목 줄은 없는 줄로 본다."""
+    n = list(lines_of(v))
+    for i in reversed(n):
+        if any(v.get(f"{k}{i}") not in (None, "") for k in ("품목", "수량", "단가", "원문품목", "품명")):
+            break
+        for k in [k for k in v if re.match(rf"^\D+{i}$", k)]:
+            del v[k]
 
 
 def lines_of(v, item="품목", qty="수량"):
@@ -435,6 +636,7 @@ def confirm(c, key, changes=None, link_event=None, hold=None):
                       (link_event, json.dumps(d["confirmed"] or d["proposal"], ensure_ascii=False), d["id"]))
             return {"status": "확정", "event_id": link_event, "linked": True, **_zero()}
         final = apply_changes(c, d["confirmed"] or d["proposal"], changes)
+        drop_empty_lines(final)
         if final.get("거래종류") == "생산":
             snap_recipe(c, final)
         for i in lines_of(final):              # 분류 + 품명으로 만든 품목 코드를 확정값에 남긴다
@@ -599,8 +801,15 @@ def desired(c, v, site, ev=None):
                 continue
             amt = round(qty * float(price)) if price is not None else 0
             money.append((cp, "AR", code, qty, price, state, pending, amt, round(amt * 0.1), v.get("청구예정일"), None))
-    if kind == "출하" and v.get("KPP실출하"):
-        moves.append(("PLT.KPP", float(v["KPP실출하"]), "EA", float(v["KPP실출하"]), "factory", f"site:{site}", "KPP"))
+    if kind == "출하":
+        kpp = v.get("KPP실출하")
+        if kpp not in (None, ""):          # 사용자가 실출하 개수를 적었을 때만 팔레트 이동을 그 값으로 맞춘다(0 = 이동 없음)
+            if float(kpp):
+                moves.append(("PLT.KPP", float(kpp), "EA", float(kpp), "factory", f"site:{site}", "KPP"))
+        elif ev:                           # 빈칸 = 아직 확인 전: 기존 이동(시트 이관값 등)을 그대로 둔다
+            moves += [(code, q, u, bq, fr, f"site:{site}", ow) for code, q, u, bq, fr, ow in c.execute(
+                "SELECT item_code, qty, unit, base_qty, from_loc, owner FROM move WHERE event_id=? AND item_code='PLT.KPP'"
+                " ORDER BY id", (ev,))]
     if kind == "매입" and v.get("지급상태") == "완료":
         settle = (v.get("결제일") or v["업무일"], v.get("결제수단"))
     return moves, money, settle, [], []
@@ -699,6 +908,9 @@ def post(c, ev, v, key):
                   (v.get("전표번호"), v["업무일"], cp, site, ev))
     moves, money, settle, facts, covers = desired(c, v, site, ev)
     rep = _zero()
+    old_basis = c.execute("SELECT b.basis FROM bill_spec b JOIN money m ON m.id=b.money_id WHERE m.event_id=? LIMIT 1",
+                          (ev,)).fetchone()
+    old_basis = re.sub(r"^(주문 증빙 없음|주문 증빙 .*?)( · |$)", "", old_basis[0]) if old_basis else ""
     # 가치 이동: 바뀐 줄만 지우고 더한다. 청구 정보만 고치면 재고는 그대로다
     have = {}
     for mid, *t in c.execute("SELECT id, item_code, qty, unit, base_qty, from_loc, to_loc, owner FROM move WHERE event_id=?", (ev,)):
@@ -743,7 +955,7 @@ def post(c, ev, v, key):
             trim, g2b = v.get(f"청구트림{i}"), v.get(f"식별번호{i}")
             proof = v.get("주문증빙")
             st = "확정" if proof and trim and g2b else "확인 대기"
-            basis = f"주문 증빙 {proof}" if proof else "주문 증빙 없음"
+            basis = (f"주문 증빙 {proof}" if proof else "주문 증빙 없음") + (f" · {old_basis}" if old_basis else "")
             c.execute("INSERT OR REPLACE INTO bill_spec(money_id,trim,g2b_id,price_vat_incl,state,basis) VALUES (?,?,?,?,?,?)",
                       (mid, trim, g2b, v.get(f"단가{i}"), st, basis))
     # 기록값: 바뀐 줄만 맞춘다
@@ -828,8 +1040,9 @@ def detail(c, ev):
             "SELECT m.item_code, i.name, m.qty FROM money m JOIN item i ON i.code=m.item_code WHERE m.event_id=?"
             " AND NOT EXISTS (SELECT 1 FROM move x WHERE x.event_id=m.event_id AND x.item_code=m.item_code)", (ev,)):
         out.append(f"품목: {name} ({code}) {qty:g} → 재고 이동 없음(재고 관리 제외)")
-    if kind == "출하" and not c.execute("SELECT 1 FROM move WHERE event_id=? AND item_code='PLT.KPP'", (ev,)).fetchone():
-        out.append("KPP 팔레트: 실출하 개수 확인 대기(상차 기록)")
+    if kind == "출하":
+        n, st = kpp_state(c, ev)
+        out.append(f"KPP 팔레트: {n:g}개 · {st}" if st else "KPP 팔레트: 실출하 개수 확인 대기(상차 기록)")
     for mid, d, name, amt, vat, due, state, pending, method in c.execute(
             "SELECT m.id, m.dir, p.name, m.amount, m.vat, m.due, m.price_state, m.pending, m.method FROM money m"
             " LEFT JOIN party p ON p.id=m.party_id WHERE m.event_id=? ORDER BY m.id", (ev,)):
