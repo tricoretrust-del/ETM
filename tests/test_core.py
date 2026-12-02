@@ -106,6 +106,17 @@ class Core(unittest.TestCase):
         self.assertEqual(r["made_m2"], 150)
         self.assertIn("㎡당", Q.month_cost_text(self.c, "2026-01"))
 
+    def test_month_bill_lists_by_demand_site_item_and_is_read_only(self):
+        r = Q.month_bill(self.c, "2026-01", "반석")
+        self.assertEqual(sorted(r["tree"]), ["라인", "주원"])                 # 수요처
+        node = r["tree"]["라인"]["A현장"]["P.PV.226N.GRY"]
+        self.assertEqual((node["qty"], node["confirmed"], node["pending"]), (110, 1000000, 1))   # S1 확정 + S4 단가 미결
+        self.assertEqual(node["invoices"], ["S1", "S4"])
+        self.assertEqual((r["confirmed_total"], r["pending_count"]), (1000000 + 30000 + 45000, 1))
+        before = self.c.total_changes
+        Q.month_bill_text(self.c, "2026-01", "반석")
+        self.assertEqual(self.c.total_changes, before)                      # 조회는 아무것도 바꾸지 않는다
+
 
 if __name__ == "__main__":
     unittest.main()

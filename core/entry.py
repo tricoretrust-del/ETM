@@ -752,6 +752,9 @@ def main(argv=None):
     s.add_argument("--hold", help="보류 사유")
     s = sub.add_parser("show", help="거래 상세")
     s.add_argument("event", type=int)
+    s = sub.add_parser("month", help="월 정산 조회 (상차월·청구상대)")
+    s.add_argument("--month", required=True)
+    s.add_argument("--bill", required=True)
     a = ap.parse_args(argv)
     c = connect(a.db)
     if a.cmd == "receive":
@@ -776,6 +779,9 @@ def main(argv=None):
             print(detail(c, r["event_id"]))
     elif a.cmd == "show":
         print(detail(c, a.event))
+    elif a.cmd == "month":
+        from .queries import month_bill_text
+        print(month_bill_text(c, a.month, a.bill))
 
 
 if __name__ == "__main__":

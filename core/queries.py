@@ -188,3 +188,48 @@ def month_cost_text(c, month):
     if r["made_m2"]:
         lines.append(f"생산 {r['made_m2']:,.0f}㎡ → ㎡당 {r['per_m2']:,.0f}원.")
     return "\n".join(lines)
+
+
+def month_bill(c, month, bill):
+    """월 정산 조회: 상차월·청구상대(채무자)를 고르면 수요처 → 현장 → 품목별 수량·금액과 원천 송장번호.
+    확정 금액과 단가 미확정(확인 대기)을 나눈다. 읽기만 하며 완결 상태를 바꾸지 않는다."""
+    rows = c.execute(
+        "SELECT COALESCE(pj.name,'(수요처 없음)'), COALESCE(s.name,'(현장 없음)'), m.item_code, COALESCE(i.name,m.item_code),"
+        " m.qty, m.unit_price, m.amount, m.vat, m.price_state, m.pending, COALESCE(e.no,'(송장번호 없음)'), e.date,"
+        " (SELECT COALESCE(SUM(x.amount),0) FROM settle x WHERE x.money_id=m.id AND NOT x.cancelled)"
+        " FROM money m JOIN event e ON e.id=m.event_id JOIN party p ON p.id=m.party_id"
+        " LEFT JOIN site s ON s.id=e.site_id LEFT JOIN project pj ON pj.id=s.project_id LEFT JOIN item i ON i.code=m.item_code"
+        " WHERE m.dir='AR' AND p.name=? AND substr(e.date,1,7)=? ORDER BY 1, 2, 3, e.date, e.no", (bill, month)).fetchall()
+    tree = {}
+    for demand, site, code, name, qty, price, amt, vat, state, pending, no, date, paid in rows:
+        node = tree.setdefault(demand, {}).setdefault(site, {}).setdefault(
+            code, {"name": name, "qty": 0.0, "confirmed": 0.0, "pending": 0, "pending_ref": 0.0, "invoices": []})
+        node["qty"] += qty or 0
+        if state == "확정":
+            node["confirmed"] += amt
+        else:
+            node["pending"] += 1
+            node["pending_ref"] += amt
+        if no not in node["invoices"]:
+            node["invoices"].append(no)
+    total = sum(r[6] for r in rows if r[8] == "확정")
+    return {"month": month, "bill": bill, "tree": tree, "confirmed_total": total,
+            "pending_count": sum(1 for r in rows if r[8] != "확정"),
+            "pending_ref": sum(r[6] for r in rows if r[8] != "확정"),
+            "invoices": sorted({r[10] for r in rows}), "lines": len(rows),
+            "settled": sum(r[12] for r in rows)}
+
+
+def month_bill_text(c, month, bill):
+    r = month_bill(c, month, bill)
+    out = [f"{month} {bill} 청구 출하: 송장 {len(r['invoices'])}건, 줄 {r['lines']}개",
+           f"확정 금액 소계 {r['confirmed_total']:,.0f}원 (부가세 별도)"
+           + (f" · 확인 대기 {r['pending_count']}줄(참고 {r['pending_ref']:,.0f}원)" if r["pending_count"] else "")]
+    for demand, sites in r["tree"].items():
+        out.append(f"■ {demand}")
+        for site, items in sites.items():
+            out.append(f"  ▷ {site}")
+            for code, n in items.items():
+                tail = f" · 확인 대기 {n['pending']}줄" if n["pending"] else ""
+                out.append(f"    {n['name']} {n['qty']:,.6g} → {n['confirmed']:,.0f}원{tail} · 송장 {', '.join(n['invoices'])}")
+    return "\n".join(out)
