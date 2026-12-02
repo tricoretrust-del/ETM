@@ -23,6 +23,8 @@ ITEMS = [
     ("P.ILP.I80N.GRY", "소형고압 I80T 그레이", "P", "M2", {}, []),
     ("PLT.KPP", "KPP 팔레트 P10", "RNT", "EA", {}, ["P10"]),
     ("P.PV.226N.GRY", "인조화강 226T.보통 그레이", "P", "M2", {}, []),
+    ("P.PV.226P.GRY", "인조화강 226T.투수 그레이", "P", "M2", {}, []),
+    ("C.PV.126P.GRY", "인조화강 126T.투수 그레이(상품)", "C", "M2", {}, []),
 ] + [(code, name, "MAT", "KG", {"TON": 1000}, []) for code, name in (
     ("MAT.CEM.OPC", "OPC"), ("MAT.CEM.WHC", "백시멘트"), ("MAT.AGG.RCA", "순환골재"), ("MAT.AGG.SAND", "모래"),
     ("MAT.AGG.8MM", "8MM"), ("MAT.AGG.SIL5", "규사#5"), ("MAT.AGG.PLS", "미장사"), ("MAT.PIG.IVR", "아이보리 안료"))]
@@ -201,6 +203,7 @@ def run(db_path, log=print):
     c.close()
     checks += run_overlap(str(db_path) + ".overlap", log)
     checks += run_repeat(str(db_path) + ".repeat", log)
+    checks += run_public(str(db_path) + ".public", log)
     return checks
 
 
@@ -337,6 +340,51 @@ def run_repeat(db_path, log=print):
     c.close()
     return checks
 
+
+# GEO.통합관리.ETM.최신.xlsx 3.출고 3569~3571행 (Note '조달청' = 관급 직납, 단가 VAT 포함)
+PUBLIC = {"거래종류": "출하", "업무일": "2026-11-11", "전표번호": "20261111-02", "청구상대": "대전광역시", "수요처": "금성백조",
+          "현장": "대전광역시 유성구 성북동 731-12", "차량": "5006", "단가기준": "VAT 포함",
+          "품목1": "P.PV.226P.GRY", "수량1": 204, "단위1": "M2", "단가1": 29500,
+          "품목2": "C.PV.126P.GRY", "수량2": 17, "단위2": "M2", "단가2": 29500,     # 126T 마감용 반쪽 블록: 대응 226T와 같은 단가
+          "KPP실출하": 13, "청구예정일": "2026-12-31"}
+
+
+def run_public(db_path, log=print):
+    """관급 직납 금성백조 20261111-02: 청구(대전광역시)와 수요처(금성백조) 구분, 청구 명세(트림·식별번호·VAT 포함 단가),
+    재고는 내부 SKU로 226T 204㎡·126T 17㎡ 한 번씩."""
+    from .queries import month_bill
+    Path(db_path).unlink(missing_ok=True)
+    c = E.connect(db_path)
+    seed(c)
+    checks = []
+    ok = lambda what, exp, act: checks.append(("관급", what, exp, act, exp == act))
+    with c:
+        E.receive(c, "3.출고!3569-3571", source="시트", values=dict(PUBLIC))
+    log(E.table(c, "3.출고!3569-3571"))
+    r = E.confirm(c, "3.출고!3569-3571")
+    log(E.detail(c, r["event_id"]))
+    st = lambda code: c.execute("SELECT COALESCE(SUM(CASE WHEN to_loc='factory' THEN base_qty ELSE -base_qty END),0)"
+                                " FROM move WHERE item_code=?", (code,)).fetchone()[0]
+    ok("청구상대·수요처", ("대전광역시", "금성백조"), c.execute(
+        "SELECT pb.name, pj.name FROM event e JOIN site s ON s.id=e.site_id JOIN project pj ON pj.id=s.project_id"
+        " JOIN party pb ON pb.id=pj.bill_party_id WHERE e.id=?", (r["event_id"],)).fetchone())
+    ok("재고: 226T·126T 내부 SKU 한 번씩(㎡)", (-204.0, -17.0), (st("P.PV.226P.GRY"), st("C.PV.126P.GRY")))
+    ok("공급가·부가세(VAT 포함 6,018,000 / 501,500을 나눔, 다시 더하지 않음)",
+       [(5470909.0, 547091.0), (455909.0, 45591.0)],
+       c.execute("SELECT amount, vat FROM money WHERE event_id=? AND dir='AR' ORDER BY id", (r["event_id"],)).fetchall())
+    spec = c.execute("SELECT b.trim, b.g2b_id, b.price_vat_incl, b.state FROM bill_spec b JOIN money m ON m.id=b.money_id"
+                     " WHERE m.event_id=? ORDER BY m.id", (r["event_id"],)).fetchall()
+    ok("청구 명세(주문 증빙 없음): 126T도 대응 226T 트림, 확인 대기",
+       [("GB-PRM-226-P", "26077099", 29500.0, "확인 대기")] * 2, spec)
+    mb = month_bill(c, "2026-11", "반석건업")
+    ok("반석건업 월 정산에 없음 / 대전광역시 월 정산에 있음", (False, True),
+       ("20261111-02" in mb["invoices"], "20261111-02" in month_bill(c, "2026-11", "대전광역시")["invoices"]))
+    r2 = E.confirm(c, "3.출고!3569-3571", {"주문증빙": "나라장터 주문서(시험용 가정)"})
+    ok("주문 증빙을 연결하면 명세 확정, 재고 이동 추가 0", (0, ["확정", "확정"]),
+       (r2["moves_added"], [x for (x,) in c.execute("SELECT b.state FROM bill_spec b JOIN money m ON m.id=b.money_id"
+                                                      " WHERE m.event_id=? ORDER BY m.id", (r["event_id"],))]))
+    c.close()
+    return checks
 
 if __name__ == "__main__":
     raise SystemExit(main())

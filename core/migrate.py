@@ -266,13 +266,39 @@ def phone(s):
     return f"{d[:3]}-{d[3:-4]}-{d[-4:]}" if len(d) in (10, 11) else (str(s).strip() or None)
 
 
+SITE_CONTACT = "현장 담당자"        # 최신 GEO 시트 3.출고 P열 '현장 담당자 연락처' (KPP 회수에 필요)
+PUBLIC_NOTE = "조달청"               # 3.출고 Note가 '조달청'인 줄 = 관급 직납: 단가·매출액이 VAT 포함
+
+
+def ship_rows(path):
+    """3.출고 행. 최신본은 P열에 '현장 담당자 연락처'가 더 있다. 그 열을 떼어 따로 돌려주고, 나머지는 이관 시험 시트와 같은 열 순서로 맞춘다.
+    반환: [(행, 열, 현장 담당자 연락처)]  — 차량연락처(기사)와 현장 담당자 연락처는 서로 다른 값이다."""
+    d = json.loads(Path(path).read_text(encoding="utf-8"))
+    head = d["values"][0] if d["values"] else []
+    has = len(head) > 15 and SITE_CONTACT in str(head[15])
+    out = []
+    for i, r in rows(path, 20 if has else 19):
+        contact = r[15] if has else ""
+        out.append((i, (r[:15] + r[16:]) if has else r, contact))
+    return out
+
+
+def is_public(r):
+    return r[11] == PUBLIC_NOTE
+
+
 def load_sites(L, ship_path, contacts=None):
     """출하처 3단계 트리를 만든다. 같은 하차지 주소가 여러 사업에 나오면 1차·2차 확인 대상으로 표시한다."""
     paths, owners = set(), defaultdict(set)
-    for i, r in rows(ship_path, 19):
+    sheet_contact = {}                 # 하차지 → 출고 시트의 현장 담당자 연락처(가장 최근 출하 기준)
+    for i, r, sc in ship_rows(ship_path):
         if not r[7] or not r[1]:
             continue
         k = site_key(r)
+        if sc and all(k):
+            if sheet_contact.get(k) and phone(sc) != sheet_contact[k]:
+                L.issue("3.출고", i, "현장 담당자 연락처가 하차지마다 여러 개", f"{k[2][:30]}")
+            sheet_contact[k] = phone(sc)
         if not k[0] or not k[1] or not k[2]:
             L.issue("3.출고", i, "출하처 단계 빠짐", f"Lv1 {k[0] or '-'} / Lv2 {k[1] or '-'} / Lv3 {k[2] or '-'}")
             continue
@@ -283,7 +309,7 @@ def load_sites(L, ship_path, contacts=None):
         if (lv1, lv2) not in proj_of:
             proj_of[(lv1, lv2)] = L.c.execute("INSERT INTO project(bill_party_id, name) VALUES (?,?)",
                                               (L.party(lv1, "채무자"), lv2)).lastrowid
-        contact = (contacts or {}).get((lv1, lv2, re.sub(r"\s", "", lv3)))
+        contact = sheet_contact.get((lv1, lv2, lv3)) or (contacts or {}).get((lv1, lv2, re.sub(r"\s", "", lv3)))
         site_of[(lv1, lv2, lv3)] = L.c.execute("INSERT INTO site(project_id, name, contact) VALUES (?,?,?)",
                                                (proj_of[(lv1, lv2)], lv3, contact)).lastrowid
     for addr, who in owners.items():
@@ -296,7 +322,9 @@ def load_sites(L, ship_path, contacts=None):
 def load_ship(L, path, site_of):
     src = "3.출고"
     by_no = defaultdict(list)
-    for i, r in rows(path, 19):
+    site_contact = {}
+    for i, r, sc in ship_rows(path):
+        site_contact[i] = phone(sc) if sc else ""
         if not r[1]:
             if any(r[3:11]) and r[10] not in ("", "-"):
                 L.issue(src, i, "날짜 없음", " ".join(r[2:11]))
@@ -320,7 +348,8 @@ def load_ship(L, path, site_of):
         bill = L.party(r0[12], "청구처")
         site = site_of.get(site_key(r0))
         ev = L.event(None if no.startswith("(") else no, r0[1], "출하", bill, f"{src}!{i0}", site_id=site,
-                     memo=" ".join(x for x in (r0[15] and f"차량 {r0[15]}", r0[16], r0[11]) if x))
+                     memo=" · ".join(x for x in (r0[15] and f"차량 {r0[15]}", r0[16] and f"기사 {phone(r0[16])}",
+                                                     site_contact.get(i0) and f"현장담당 {site_contact[i0]}", r0[11]) if x))
         for i, r in lines:
             sku, qty, price, amt = r[7], num(r[8]), num(r[9]), num(r[10])
             pid = L.party(r[12], "청구처") or bill
@@ -353,6 +382,11 @@ def load_ship(L, path, site_of):
                 last_price[(pid, sku)] = last_price[sku] = price
                 if amt is None:
                     amt = (qty or 0) * price
+            if is_public(r):     # 관급: 단가·매출액이 VAT 포함. 공급가와 부가세로 나누고 VAT를 다시 더하지 않는다
+                supply = round(amt / 1.1)
+                L.money(ev, pid, "AR", sku, supply, amt - supply, qty, round(price / 1.1, 4) if price else price,
+                        state=state, pending=pending)
+                continue
             L.money(ev, pid, "AR", sku, amt, round(amt * 0.1), qty, price, state=state, pending=pending)
         fr = [(i, num(r[17])) for i, r in lines if num(r[17])]
         if not fr or r0[1][:7] in cost_has_frt:

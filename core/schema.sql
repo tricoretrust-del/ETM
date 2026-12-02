@@ -40,6 +40,12 @@ CREATE TABLE site (                 -- Lv3 하차지
     UNIQUE (project_id, name)
 );
 
+CREATE TABLE same_site (            -- 같은 하차지로 확인된 표기(예: 띄어쓰기만 다른 주소). 조회에서 대표 하차지로 묶는다
+    site_id INTEGER PRIMARY KEY REFERENCES site(id),
+    main_site_id INTEGER NOT NULL REFERENCES site(id),
+    memo TEXT NOT NULL DEFAULT ''   -- 확인 근거
+);
+
 -- 사건과 그 결과 -----------------------------------------------------------------
 CREATE TABLE event (                -- 일어난 일 1건
     id INTEGER PRIMARY KEY,
@@ -106,6 +112,15 @@ CREATE TABLE covered (              -- 같은 가치 이동이 다른 출처(시
     by_event_id INTEGER REFERENCES event(id),            -- 이미 반영한 거래 (예: 4.생산매입 행)
     state TEXT NOT NULL CHECK (state IN ('연결','확인 대기')),   -- 연결 = 추가 반영 없음, 확인 대기 = 수량 충돌로 반영 보류
     memo TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE bill_spec (            -- 관급 청구 명세: 주문 품목(트림)·나라장터 식별번호·VAT 포함 단가. 재고는 money의 내부 SKU를 따른다
+    money_id INTEGER PRIMARY KEY REFERENCES money(id),
+    trim TEXT,                      -- 예: GB-PRM-226-P (126T 마감용 반쪽 블록은 대응 226T의 트림)
+    g2b_id TEXT,                    -- 나라장터 식별번호
+    price_vat_incl REAL,            -- VAT 포함 단가
+    state TEXT NOT NULL CHECK (state IN ('확정','확인 대기')),   -- 주문 증빙이 없으면 확인 대기
+    basis TEXT NOT NULL DEFAULT ''  -- 근거 (주문 증빙, 단가표 후보 등)
 );
 
 -- 증빙과 확인표 (기록 단계) -------------------------------------------------------

@@ -1,6 +1,8 @@
 """조회: 보관하지 않고 사건·가치·돈·완결에서 계산한다."""
 from __future__ import annotations
 
+import re
+
 
 def stock(c, item=None, until=None):
     """공장 재고 = 공장으로 들어온 기본 단위 수량 − 공장에서 나간 수량."""
@@ -191,39 +193,54 @@ def month_cost_text(c, month):
 
 
 def month_bill(c, month, bill):
-    """월 정산 조회: 상차월·청구상대(채무자)를 고르면 수요처 → 현장 → 품목별 수량·금액과 원천 송장번호.
-    확정 금액과 단가 미확정(확인 대기)을 나눈다. 읽기만 하며 완결 상태를 바꾸지 않는다."""
+    """월 정산 조회: 상차월·청구상대(채무자)를 고르면 수요처 → 현장 → 품목별 수량(품목 단위)·금액과 원천 송장번호.
+    확정 금액과 단가 미확정(확인 대기)을 나눈다. 같은 하차지로 확인된 표기(same_site)만 묶는다. 읽기만 한다."""
     rows = c.execute(
-        "SELECT COALESCE(pj.name,'(수요처 없음)'), COALESCE(s.name,'(현장 없음)'), m.item_code, COALESCE(i.name,m.item_code),"
+        "SELECT COALESCE(pj.name,'(수요처 없음)'), COALESCE(ms.name, s.name, '(현장 없음)'), m.item_code, COALESCE(i.name,m.item_code),"
         " m.qty, m.unit_price, m.amount, m.vat, m.price_state, m.pending, COALESCE(e.no,'(송장번호 없음)'), e.date,"
-        " (SELECT COALESCE(SUM(x.amount),0) FROM settle x WHERE x.money_id=m.id AND NOT x.cancelled)"
+        " (SELECT COALESCE(SUM(x.amount),0) FROM settle x WHERE x.money_id=m.id AND NOT x.cancelled), COALESCE(i.base_unit,''),"
+        " b.trim, b.g2b_id, b.price_vat_incl, b.state, pj.id"
         " FROM money m JOIN event e ON e.id=m.event_id JOIN party p ON p.id=m.party_id"
-        " LEFT JOIN site s ON s.id=e.site_id LEFT JOIN project pj ON pj.id=s.project_id LEFT JOIN item i ON i.code=m.item_code"
+        " LEFT JOIN site s ON s.id=e.site_id LEFT JOIN same_site ss ON ss.site_id=s.id LEFT JOIN site ms ON ms.id=ss.main_site_id"
+        " LEFT JOIN project pj ON pj.id=s.project_id LEFT JOIN item i ON i.code=m.item_code"
+        " LEFT JOIN bill_spec b ON b.money_id=m.id"
         " WHERE m.dir='AR' AND p.name=? AND substr(e.date,1,7)=? ORDER BY 1, 2, 3, e.date, e.no", (bill, month)).fetchall()
-    tree = {}
-    for demand, site, code, name, qty, price, amt, vat, state, pending, no, date, paid in rows:
+    tree, units = {}, {}
+    for demand, site, code, name, qty, price, amt, vat, state, pending, no, date, paid, unit, trim, g2b, pvi, bst, pj in rows:
         node = tree.setdefault(demand, {}).setdefault(site, {}).setdefault(
-            code, {"name": name, "qty": 0.0, "confirmed": 0.0, "pending": 0, "pending_ref": 0.0, "invoices": []})
+            code, {"name": name, "unit": unit, "qty": 0.0, "confirmed": 0.0, "vat": 0.0, "pending": 0, "pending_ref": 0.0,
+                   "invoices": [], "spec": set()})
         node["qty"] += qty or 0
+        units[unit] = units.get(unit, 0) + (qty or 0)
         if state == "확정":
             node["confirmed"] += amt
+            node["vat"] += vat
         else:
             node["pending"] += 1
             node["pending_ref"] += amt
         if no not in node["invoices"]:
             node["invoices"].append(no)
-    total = sum(r[6] for r in rows if r[8] == "확정")
-    return {"month": month, "bill": bill, "tree": tree, "confirmed_total": total,
-            "pending_count": sum(1 for r in rows if r[8] != "확정"),
-            "pending_ref": sum(r[6] for r in rows if r[8] != "확정"),
-            "invoices": sorted({r[10] for r in rows}), "lines": len(rows),
-            "settled": sum(r[12] for r in rows)}
+        if trim or g2b or pvi:
+            node["spec"].add((trim, g2b, pvi, bst))
+    # 띄어쓰기만 다른 하차지: 같은 하차지로 확인되지 않았으면 묶지 않고 후보로만 알린다
+    alike = {}
+    for demand, sites in tree.items():
+        for site in sites:
+            alike.setdefault((demand, re.sub(r"\s", "", site)), []).append(site)
+    candidates = [(d, names) for (d, _), names in alike.items() if len(names) > 1]
+    ok = [r for r in rows if r[8] == "확정"]
+    return {"month": month, "bill": bill, "tree": tree, "units": units,
+            "confirmed_total": sum(r[6] for r in ok), "confirmed_vat": sum(r[7] for r in ok),
+            "pending_count": len(rows) - len(ok), "pending_ref": sum(r[6] for r in rows if r[8] != "확정"),
+            "invoices": sorted({r[10] for r in rows}), "lines": len(rows), "settled": sum(r[12] for r in rows),
+            "same_site_candidates": candidates}
 
 
 def month_bill_text(c, month, bill):
     r = month_bill(c, month, bill)
     out = [f"{month} {bill} 청구 출하: 송장 {len(r['invoices'])}건, 줄 {r['lines']}개",
-           f"확정 금액 소계 {r['confirmed_total']:,.0f}원 (부가세 별도)"
+           "수량(단위별): " + " · ".join(f"{u or '단위 없음'} {q:,.6g}" for u, q in sorted(r["units"].items())),
+           f"확정 금액 소계 {r['confirmed_total']:,.0f}원 + 부가세 {r['confirmed_vat']:,.0f}원"
            + (f" · 확인 대기 {r['pending_count']}줄(참고 {r['pending_ref']:,.0f}원)" if r["pending_count"] else "")]
     for demand, sites in r["tree"].items():
         out.append(f"■ {demand}")
@@ -231,5 +248,9 @@ def month_bill_text(c, month, bill):
             out.append(f"  ▷ {site}")
             for code, n in items.items():
                 tail = f" · 확인 대기 {n['pending']}줄" if n["pending"] else ""
-                out.append(f"    {n['name']} {n['qty']:,.6g} → {n['confirmed']:,.0f}원{tail} · 송장 {', '.join(n['invoices'])}")
+                out.append(f"    {n['name']} {n['qty']:,.6g} {n['unit']} → {n['confirmed']:,.0f}원{tail} · 송장 {', '.join(n['invoices'])}")
+                for trim, g2b, pvi, st in sorted(n["spec"], key=str):
+                    out.append(f"      청구 명세: 트림 {trim or '-'} · 식별번호 {g2b or '-'} · VAT 포함 단가 {pvi or 0:,.0f}원 · {st}")
+    for d, names in r["same_site_candidates"]:
+        out.append(f"※ {d}: 띄어쓰기만 다른 현장 {len(names)}개({' / '.join(names)}). 같은 하차지로 확인되면 묶는다.")
     return "\n".join(out)

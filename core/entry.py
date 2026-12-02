@@ -31,6 +31,8 @@ from collections import Counter
 from pathlib import Path
 
 SCHEMA = Path(__file__).with_name("schema.sql")
+MAS_MODEL = Path(__file__).resolve().parent.parent / "docs" / "data" / "etm_mas_model.json"
+PUBLIC_BILL = re.compile(r"(특별시|광역시|특별자치|조달청|[도시군구]$)")     # 지자체 채무자 = 관급 (RBK-35)
 
 KIND = {"원자재 매입": "매입", "부자재·소모품 매입": "매입", "임대물품 입고": "매입", "서비스 매입": "매입", "출하": "출하"}
 UNIT = {"톤": "TON", "TON": "TON", "m2": "M2", "M2": "M2", "㎡": "M2", "m3": "M3", "M3": "M3", "EA": "EA", "개": "EA",
@@ -50,7 +52,8 @@ def connect(db_path):
         c.executescript(SCHEMA.read_text(encoding="utf-8"))
     else:      # 이전 구조의 DB(이관 DB 등): 증빙·기록값 표와 배합 적용 시작일을 더한다
         ddl = SCHEMA.read_text(encoding="utf-8")
-        part = ddl[ddl.index("CREATE TABLE fact"):ddl.index("-- 이관 시험 기록")]  # fact, covered, doc
+        part = ddl[ddl.index("CREATE TABLE fact"):ddl.index("-- 이관 시험 기록")]  # fact, covered, bill_spec, doc
+        part += ddl[ddl.index("CREATE TABLE same_site"):ddl.index("-- 사건과 그 결과")]
         c.executescript(part.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "))
         cols = [r[1] for r in c.execute("PRAGMA table_info(recipe)")]
         for col in ("valid_from", "source"):
@@ -233,6 +236,8 @@ def propose(c, raw):
         p["송장팔레트"] = raw.get("송장팔레트") or (float(raw["팔레트"]) if str(raw.get("팔레트", "")).isdigit() else None)
         p["KPP실출하"] = None                      # 송장의 팔레트 수는 포장 예상. 상차 후 실수량으로 확인
         p["청구예정일"] = month_end_next(p["업무일"]) if p["업무일"] else None
+        if p["청구상대"] and PUBLIC_BILL.search(p["청구상대"]):
+            p["단가기준"] = "VAT 포함"            # 관급 단가는 VAT 포함
         counter = p["청구상대"]
     else:
         counter = party
@@ -264,6 +269,8 @@ def receive(c, doc_key, raw_text=None, source="DEX v0.3", values=None, raw_value
         raw_v, prop = (raw_values if raw_values is not None else values), dict(values)
         if prop.get("거래종류") == "생산":
             prefill_candidates(c, prop)
+        if prop.get("거래종류") == "출하" and prop.get("단가기준") == "VAT 포함":
+            prefill_public(c, prop)
         raw_text = raw_text or json.dumps(values, ensure_ascii=False)
     else:
         raw_v = parse_dex(raw_text)
@@ -397,6 +404,27 @@ def confirm(c, key, changes=None, link_event=None, hold=None):
         return {"status": "확정", "event_id": ev, **rep}
 
 
+def public_model(code, price):
+    """관급 청구 명세 후보: 내부 SKU의 규격(226T·228T, 투수 P/보통 N)과 VAT 포함 단가가 단가표(ETM.MAS 모델명)의 한 줄과 맞으면 그 트림·식별번호.
+    126T·128T 마감용 반쪽 블록은 대응 226T·228T의 트림과 단가를 쓴다."""
+    m = re.search(r"\.([12])(2[68])([NP])\.", code or "")
+    if not m or not MAS_MODEL.exists():
+        return None
+    size, base = f"2{m.group(2)}T", m.group(3)
+    hits = [x for x in json.loads(MAS_MODEL.read_text(encoding="utf-8"))["models"]
+            if x["size"] == size and x["base"] == base and abs(x["price_vat_incl"] - float(price or 0)) < 0.5]
+    return hits[0] if len(hits) == 1 else None
+
+
+def prefill_public(c, v):
+    """관급 출하: 청구 트림·나라장터 식별번호 후보를 단가표에서 채운다. 주문 증빙이 없으면 확정하지 않는다."""
+    for i in lines_of(v):
+        hit = public_model(v.get(f"품목{i}"), v.get(f"단가{i}"))
+        v.setdefault(f"청구트림{i}", hit["trim"] if hit else None)
+        v.setdefault(f"식별번호{i}", hit["g2b_id"] if hit else None)
+    v.setdefault("주문증빙", None)
+
+
 def prefill_candidates(c, v, ev=None):
     """생산: 같은 날 다른 출처의 같은 품목 생산을 '연결후보{줄}'로 미리 채운다. 자동 연결은 하지 않는다.
     사용자는 확인표에서 연결{줄} = 연결(후보 승인) 또는 별도만 고르면 된다."""
@@ -496,11 +524,18 @@ def desired(c, v, site, ev=None):
             vat = round(amt * 0.1) if v.get("부가세") == "별도" else 0
             money.append((cp, "AP", code, qty, price, "확정", None, amt, vat, v.get("지급예정일"), v.get("결제수단")))
         else:
-            if stocked:
-                moves.append((code, qty, unit or "", base_qty(c, code, qty, unit), "factory", f"site:{site}", "own"))
+            if stocked:     # 기본 단위와 같으면 단위 칸은 비워 둔다(시트 이관 기록과 같은 모양)
+                u = "" if unit in (None, "", item_row(c, code)[3]) else unit
+                moves.append((code, qty, u, base_qty(c, code, qty, unit), "factory", f"site:{site}", "own"))
             if code == "PLT.KPP":
                 continue
             state, pending = ("확정", None) if price is not None else ("미결", "단가")
+            if v.get("단가기준") == "VAT 포함" and price is not None:   # 관급: VAT를 다시 더하지 않는다
+                total = round(qty * float(price))
+                amt = round(total / 1.1)
+                money.append((cp, "AR", code, qty, round(float(price) / 1.1, 4), state, pending, amt, total - amt,
+                              v.get("청구예정일"), None))
+                continue
             amt = round(qty * float(price)) if price is not None else 0
             money.append((cp, "AR", code, qty, price, state, pending, amt, round(amt * 0.1), v.get("청구예정일"), None))
     if kind == "출하" and v.get("KPP실출하"):
@@ -631,6 +666,22 @@ def post(c, ev, v, key):
         for _ in range(n - len(have.get(t, []))):
             c.execute(f"INSERT INTO money(event_id,{cols}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (ev, *t))
             rep["money_added"] += 1
+    # 관급 청구 명세: 돈 줄(내부 SKU)마다 트림·식별번호·VAT 포함 단가. 주문 증빙이 없으면 확인 대기
+    c.execute("DELETE FROM bill_spec WHERE money_id NOT IN (SELECT id FROM money)")
+    if v["거래종류"] == "출하" and v.get("단가기준") == "VAT 포함":
+        spec = {}
+        for i in lines_of(v):
+            spec.setdefault(v[f"품목{i}"], []).append(i)
+        for mid, code in c.execute("SELECT id, item_code FROM money WHERE event_id=? AND dir='AR' ORDER BY id", (ev,)).fetchall():
+            i = (spec.get(code) or [None]).pop(0) if spec.get(code) else None
+            if i is None:
+                continue
+            trim, g2b = v.get(f"청구트림{i}"), v.get(f"식별번호{i}")
+            proof = v.get("주문증빙")
+            st = "확정" if proof and trim and g2b else "확인 대기"
+            basis = f"주문 증빙 {proof}" if proof else "단가표(ETM.MAS 모델명) 후보, 주문 증빙 없음"
+            c.execute("INSERT OR REPLACE INTO bill_spec(money_id,trim,g2b_id,price_vat_incl,state,basis) VALUES (?,?,?,?,?,?)",
+                      (mid, trim, g2b, v.get(f"단가{i}"), st, basis))
     # 기록값: 바뀐 줄만 맞춘다
     have = {}
     for fid, *t in c.execute("SELECT id, name, item_code, qty, unit, memo FROM fact WHERE event_id=?", (ev,)):
@@ -730,7 +781,22 @@ def detail(c, ev):
         if state == "미결":
             line += f" · 단가 미결({pending})"
         out.append(line)
+        b = c.execute("SELECT trim, g2b_id, price_vat_incl, state, basis FROM bill_spec WHERE money_id=?", (mid,)).fetchone()
+        if b:
+            out.append(f"  청구 명세: 트림 {b[0] or '-'} · 식별번호 {b[1] or '-'} · VAT 포함 단가 {b[2] or 0:,.0f}원 · {b[3]} ({b[4]})")
     return "\n".join(out)
+
+
+def same_site(c, main, other, memo):
+    """같은 하차지로 확인된 표기를 대표 하차지에 묶는다(조회에서 한 줄). 같은 사업 안에서만."""
+    a = c.execute("SELECT id, project_id FROM site WHERE name=?", (main,)).fetchall()
+    b = c.execute("SELECT id, project_id FROM site WHERE name=?", (other,)).fetchall()
+    pairs = [(x, y) for x, px in a for y, py in b if px == py and x != y]
+    if len(pairs) != 1:
+        raise ValueError(f"같은 사업 안의 하차지 한 쌍을 찾지 못함: {main} / {other}")
+    with c:
+        c.execute("INSERT OR REPLACE INTO same_site(site_id, main_site_id, memo) VALUES (?,?,?)", (pairs[0][1], pairs[0][0], memo))
+    return pairs[0]
 
 
 # -- CLI ---------------------------------------------------------------------------

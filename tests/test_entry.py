@@ -102,6 +102,24 @@ class Entry(unittest.TestCase):
         self.assertIn("배합기준(G.MX.11)", r["hold"])
         self.assertEqual(c.execute("SELECT COUNT(*) FROM move").fetchone()[0], 0)
 
+    def test_same_site_only_when_confirmed(self):
+        from core import queries as Q
+        c = E.connect(self.db)
+        D.seed(c)
+        for key, site, no in (("a", "평택시 송탄로 170 (롯데캐슬아파트)", "X-1"), ("b", "평택시 송탄로 170(롯데캐슬아파트)", "X-2")):
+            v = dict(D.SHEET["3.출고!3561-3562"], 현장=site, 전표번호=no)
+            with c:
+                E.receive(c, key, source="시트", values=v)
+            E.confirm(c, key)
+        r = Q.month_bill(c, "2026-11", "반석건업")
+        self.assertEqual(len(r["tree"]["수지씨엔에스"]), 2)                 # 확인 전에는 묶지 않는다
+        self.assertEqual(len(r["same_site_candidates"]), 1)
+        self.assertEqual(r["units"], {"M2": 338.0})                         # 단위별 수량
+        E.same_site(c, "평택시 송탄로 170 (롯데캐슬아파트)", "평택시 송탄로 170(롯데캐슬아파트)", "시험: 같은 하차지 확인")
+        r = Q.month_bill(c, "2026-11", "반석건업")
+        self.assertEqual(list(r["tree"]["수지씨엔에스"]), ["평택시 송탄로 170 (롯데캐슬아파트)"])
+        self.assertEqual(r["same_site_candidates"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

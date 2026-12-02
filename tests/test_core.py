@@ -117,6 +117,27 @@ class Core(unittest.TestCase):
         Q.month_bill_text(self.c, "2026-01", "반석")
         self.assertEqual(self.c.total_changes, before)                      # 조회는 아무것도 바꾸지 않는다
 
+    def test_latest_sheet_keeps_site_contact_apart_from_driver(self):
+        # 최신 GEO 3.출고: P열 '현장 담당자 연락처'가 더 있다. 기사(차량연락처)와 따로 보관한다
+        d = tempfile.mkdtemp()
+        for n in ("sku.json", "cost.json", "prod.json", "raw1.json", "stock5.json"):
+            open(os.path.join(d, n), "w").write(open(os.path.join(self.d, n)).read())
+        head = ["순번", "상차일자", "송장번호", "유형", "종류", "규격", "컬러", "SKU", "출하량", "단가", "매출액", "Note", "청구서",
+                "수요처", "현장", "현장 담당자\n연락처", "차량번호", "차량연락처", "운반비", "지급여부"]
+        write(d, "ship.json", [head,
+            ["1", "2026-01-05", "S1", "생산판매", "인조화강", "226T.보통", "그레이", "P.PV.226N.GRY", "100", "10,000", "1,000,000", "",
+             "반석", "라인", "A현장", "1055221234", "1824", "1046768508", "", ""],
+            ["2", "2026-01-06", "S2", "생산판매", "인조화강", "226T.보통", "그레이", "P.PV.226N.GRY", "10", "29,500", "295,000", "조달청",
+             "대전광역시", "금성", "B현장", "", "5006", "", "", ""]])
+        c = migrate(d, os.path.join(d, "t.db"))
+        self.assertEqual(c.execute("SELECT contact FROM site WHERE name='A현장'").fetchone()[0], "010-5522-1234")
+        memo = c.execute("SELECT memo FROM event WHERE no='S1'").fetchone()[0]
+        self.assertIn("기사 010-4676-8508", memo)
+        self.assertIn("현장담당 010-5522-1234", memo)
+        # 관급(Note 조달청): 매출액 295,000원은 VAT 포함 → 공급가 268,182 + 부가세 26,818 (VAT를 다시 더하지 않음)
+        self.assertEqual(c.execute("SELECT amount, vat FROM money WHERE item_code='P.PV.226N.GRY' AND qty=10").fetchone(),
+                         (268182.0, 26818.0))
+
 
 if __name__ == "__main__":
     unittest.main()
