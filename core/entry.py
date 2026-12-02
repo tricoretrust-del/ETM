@@ -1,0 +1,532 @@
+"""기록 → 확인 → 저장 → 조회 (매입·입고, 출하).
+
+흐름
+1. receive  : DEX 결과(붙여넣기) 또는 직접입력을 증빙(doc)으로 받는다. 원문값과 제안값을 만든다.
+2. table    : 확인표. 칸마다 원문값 · 제안값 · 확정값을 보여 준다.
+3. confirm  : 사용자가 바꾼 칸만 넘긴다. 핵심값이 비어 있으면 장부 반영을 보류한다.
+              확정되면 거래(event)를 만들거나 찾아서 가치 이동(move)과 돈(money)을 맞춘다.
+              이미 있는 거래면 달라진 줄만 바꾼다. 같은 증빙을 다시 처리해도 추가 반영은 없다.
+4. detail   : 거래 상세. 품목 수량, 재고 증감, 청구·지급 상대와 미결·완료 상태.
+
+규칙 근거 (ETM.MAIN RBK)
+- DEX 제안값과 사용자 확정값을 구분한다(RBK-05). 사용자 확정값이 최종값이다.
+- 부자재·재고관리 제외 품목은 매입 기록(채무)만 남기고 재고 이동을 만들지 않는다(RBK-34, 품목 식별과 재고 관리).
+- 번호가 다른 송장이나 별도 배차는 각각 유지한다. 귀속이 불명확한 원문은 보류한다(출하 동일성).
+- 출하 KPP 팔레트는 청구하지 않는다(RBK-15). 실출하 개수는 상차 기록으로 확인한 값만 쓴다(출하 필수 확인).
+- 원자재 매입·제품 납품은 통상 거래월 다음 달 말 정산을 제안한다(정산 시점).
+- 지마켓 구매는 NH기업카드·완료를 기본값으로 제안한다(지마켓 구매).
+- 원자재 매입 단가는 같은 매입처·품목의 직전 확정 단가를 제안한다(원자재 매입 단가 제안).
+
+실행: python3 -m core.entry --help
+"""
+from __future__ import annotations
+
+import argparse
+import calendar
+import json
+import re
+import sqlite3
+import sys
+from collections import Counter
+from pathlib import Path
+
+SCHEMA = Path(__file__).with_name("schema.sql")
+
+KIND = {"원자재 매입": "매입", "부자재·소모품 매입": "매입", "임대물품 입고": "매입", "서비스 매입": "매입", "출하": "출하"}
+UNIT = {"톤": "TON", "TON": "TON", "m2": "M2", "M2": "M2", "㎡": "M2", "m3": "M3", "M3": "M3", "EA": "EA", "개": "EA",
+        "포": "BAG", "BAG": "BAG", "Bag": "BAG", "톤백": "BAG"}
+CARD_DEFAULT = {"지마켓": ("NH기업카드", "완료")}          # 사용자 확정: 지마켓 구매 기본값
+# 확인표의 핵심값. 비어 있으면 해당 장부 반영을 보류한다
+REQUIRED = {"매입": ["업무일", "지급상대"], "출하": ["업무일", "청구상대", "수요처", "현장"]}
+LINE_KEYS = ("품목", "수량", "단위", "단가")
+
+
+# -- 공통 -------------------------------------------------------------------------
+def connect(db_path):
+    """시험용 DB. 없으면 보관 구조를 만든다. 기존 DB에 증빙 표가 없으면 더한다."""
+    new = not Path(db_path).exists()
+    c = sqlite3.connect(db_path)
+    if new:
+        c.executescript(SCHEMA.read_text(encoding="utf-8"))
+    elif not c.execute("SELECT 1 FROM sqlite_master WHERE name='doc'").fetchone():
+        ddl = SCHEMA.read_text(encoding="utf-8")
+        c.executescript(ddl[ddl.index("CREATE TABLE doc"):ddl.index("-- 이관 시험 기록")])
+    return c
+
+
+def norm_party(s):
+    s = re.sub(r"주식회사|\(주\)|㈜", "", s or "").strip()
+    return re.sub(r"\s+", "", s) if len(s.replace(" ", "")) <= 4 else s      # '성 신' → '성신'
+
+
+def month_end_next(d):
+    y, m = int(d[:4]), int(d[5:7]) + 1
+    if m == 13:
+        y, m = y + 1, 1
+    return f"{y:04d}-{m:02d}-{calendar.monthrange(y, m)[1]:02d}"
+
+
+def party_id(c, name, role=""):
+    if not name:
+        return None
+    r = c.execute("SELECT id FROM party WHERE name=?", (name,)).fetchone()
+    return r[0] if r else c.execute("INSERT INTO party(name,roles) VALUES (?,?)", (name, role)).lastrowid
+
+
+def site_id(c, bill, demand, site, contact=None):
+    """출하처 3단계: 채무자 → 사업(수요처) → 하차지."""
+    pb = party_id(c, bill, "채무자")
+    pj = c.execute("SELECT id FROM project WHERE bill_party_id=? AND name=?", (pb, demand)).fetchone()
+    pj = pj[0] if pj else c.execute("INSERT INTO project(bill_party_id,name) VALUES (?,?)", (pb, demand)).lastrowid
+    s = c.execute("SELECT id, contact FROM site WHERE project_id=? AND name=?", (pj, site)).fetchone()
+    if not s:
+        return c.execute("INSERT INTO site(project_id,name,contact) VALUES (?,?,?)", (pj, site, contact)).lastrowid
+    if contact and not s[1]:
+        c.execute("UPDATE site SET contact=? WHERE id=?", (contact, s[0]))
+    return s[0]
+
+
+def item_row(c, code):
+    return c.execute("SELECT code, name, type, base_unit, conv FROM item WHERE code=?", (code,)).fetchone()
+
+
+def ensure_item(c, code, name):
+    """확정값에 처음 보는 부자재 코드가 오면 등록한다(재고 관리 안 함). 그 밖의 미등록 코드는 오류."""
+    if item_row(c, code):
+        return
+    if code.startswith("SUB."):
+        c.execute("INSERT INTO item(code,name,type,base_unit) VALUES (?,?,'SUB','EA')", (code, name or code))
+    else:
+        raise ValueError(f"기준정보에 없는 품목 코드: {code}")
+
+
+def find_item(c, raw, supplier=None):
+    """원문 품명 → 품목 코드. 공급처 한정 별칭('성신:SDC08')을 먼저 본다. 후보가 없거나 여럿이면 None(확인)."""
+    if not raw:
+        return None
+    if re.match(r"^(P|C|S|MAT|SUB|CHG|RNT)\.", raw):
+        return raw.split()[0]
+    keys = ([f"{supplier}:{raw}"] if supplier else []) + [raw]
+    for k in keys:
+        hits = [code for code, al in c.execute("SELECT code, aliases FROM item") if k in json.loads(al or "[]")]
+        if len(hits) == 1:
+            return hits[0]
+    return None
+
+
+# -- 1. 받기: DEX v0.3 결과 → 원문값 · 제안값 ------------------------------------------
+ITEM_RE = re.compile(r"^(?P<name>.*?)\s*(?P<qty>\d[\d,]*(?:\.\d+)?)\s*(?P<unit>톤백|톤|TON|m2|M2|㎡|m3|M3|EA|개|포|BAG|Bag)?"
+                     r"(?:\s*\(\d+P\))?$")
+
+
+def parse_item(seg):
+    left, _, right = seg.partition(" → ")
+    text = right or left
+    m = ITEM_RE.match(text.strip())
+    if m and m.group("unit"):
+        name, qty, unit = m.group("name").strip(), float(m.group("qty").replace(",", "")), UNIT[m.group("unit")]
+    else:
+        name, qty, unit = text.strip(), None, None
+    return {"원문": left.strip(), "품명": name, "수량": qty, "단위": unit}
+
+
+def parse_dex(text):
+    """DEX v0.3 처리결과 한 줄을 칸으로 나눈다. 판독한 그대로이며 판단은 하지 않는다."""
+    segs = [s.strip() for s in text.split(" | ")]
+    head = re.search(r"\[(.+?) · (.+?)\]", segs[0])
+    v = {"거래종류": head.group(1) if head else None, "문서종류": head.group(2) if head else None, "품목들": []}
+    tags = {"업무일": "업무일", "번호": "전표번호", "지급": "지급", "청구": "청구", "현장담당": "현장담당", "현장": "현장",
+            "차량": "차량", "기사": "기사", "팔레트": "팔레트", "근거:": "근거"}
+    for s in segs[1:]:
+        if s.startswith("확인:"):
+            v["확인요청"] = s[3:].strip()
+            continue
+        if s.startswith("문서 ") and " → 상대 " in s:
+            v["문서상업체"], v["상대"] = s[3:].split(" → 상대 ", 1)
+            continue
+        if s.startswith("상대 "):
+            v["상대"] = s[3:]
+            continue
+        for t, k in tags.items():
+            if s.startswith(t + " ") or (t.endswith(":") and s.startswith(t)):
+                val = s[len(t):].strip()
+                if k == "업무일":
+                    val = val[:10]
+                v[k] = val
+                break
+        else:
+            it = parse_item(s)
+            if re.search(r"팔레트|파레트", it["원문"]) or it["품명"].startswith("C.PLT"):
+                v["송장팔레트"] = it["수량"]          # 송장의 팔레트 수 = 포장 예상량(실출하는 상차 기록으로 확인)
+            else:
+                v["품목들"].append(it)
+    return v
+
+
+def propose(c, raw):
+    """원문값에 기준정보와 과거 확정 거래를 붙여 제안값을 만든다. 확정은 사용자가 한다."""
+    kind = KIND.get(raw.get("거래종류"))
+    p = {"거래종류": kind, "업무일": raw.get("업무일"), "전표번호": raw.get("전표번호"), "차량": raw.get("차량")}
+    party = norm_party(raw.get("상대"))
+    if kind == "매입":
+        p["문서상업체"] = norm_party(raw.get("문서상업체") or raw.get("상대"))
+        p["지급상대"] = norm_party(raw.get("지급")) or party
+        p["부가세"] = "별도"
+        p["지급상태"], p["결제수단"], p["결제금액"] = "미결", None, None
+        p["지급예정일"] = month_end_next(p["업무일"]) if p["업무일"] else None
+        if p["지급상대"] in CARD_DEFAULT:
+            p["결제수단"], p["지급상태"] = CARD_DEFAULT[p["지급상대"]]
+            p["지급예정일"] = p["업무일"]
+        counter = p["지급상대"]
+    elif kind == "출하":
+        p["청구상대"] = norm_party(raw.get("청구")) or None
+        p["수요처"] = party
+        p["현장"], p["현장담당"] = raw.get("현장"), raw.get("현장담당")
+        p["송장팔레트"] = raw.get("송장팔레트") or (float(raw["팔레트"]) if str(raw.get("팔레트", "")).isdigit() else None)
+        p["KPP실출하"] = None                      # 송장의 팔레트 수는 포장 예상. 상차 후 실수량으로 확인
+        p["청구예정일"] = month_end_next(p["업무일"]) if p["업무일"] else None
+        counter = p["청구상대"]
+    else:
+        counter = party
+    for i, it in enumerate(raw.get("품목들", []), 1):
+        code = find_item(c, it["품명"], party) or find_item(c, it["원문"], party)
+        p[f"원문품목{i}"] = it["원문"] or it["품명"]
+        p[f"품목{i}"], p[f"수량{i}"], p[f"단위{i}"] = code, it["수량"], it["단위"]
+        p[f"단가{i}"] = last_price(c, counter, code) if code and counter else None
+    return p
+
+
+def last_price(c, party, code):
+    """같은 상대·품목의 직전 확정 단가."""
+    r = c.execute("SELECT m.unit_price FROM money m JOIN event e ON e.id=m.event_id JOIN party p ON p.id=m.party_id"
+                  " WHERE p.name=? AND m.item_code=? AND m.price_state='확정' AND m.unit_price IS NOT NULL"
+                  " ORDER BY e.date DESC, m.id DESC LIMIT 1", (party, code)).fetchone()
+    return r[0] if r else None
+
+
+def receive(c, doc_key, raw_text=None, source="DEX v0.3", values=None):
+    """증빙을 받는다. 같은 doc_key가 이미 있으면 그대로 둔다(재처리해도 새 증빙을 만들지 않음).
+    values: 직접입력·시트 행처럼 이미 칸으로 된 값(원문값 = 제안값)."""
+    r = c.execute("SELECT id FROM doc WHERE doc_key=?", (doc_key,)).fetchone()
+    if r:
+        return r[0]
+    if values is not None:
+        raw_v, prop = values, dict(values)
+        raw_text = raw_text or json.dumps(values, ensure_ascii=False)
+    else:
+        raw_v = parse_dex(raw_text)
+        prop = propose(c, raw_v)
+    return c.execute("INSERT INTO doc(doc_key,source,raw,raw_values,proposal) VALUES (?,?,?,?,?)",
+                     (doc_key, source, raw_text, json.dumps(raw_v, ensure_ascii=False),
+                      json.dumps(prop, ensure_ascii=False))).lastrowid
+
+
+# -- 2. 확인표 ----------------------------------------------------------------------
+def _doc(c, key):
+    r = c.execute("SELECT id, source, raw_values, proposal, confirmed, status, hold_reason, event_id FROM doc"
+                  " WHERE doc_key=?", (key,)).fetchone()
+    if not r:
+        raise KeyError(f"증빙 없음: {key}")
+    return {"id": r[0], "source": r[1], "raw": json.loads(r[2]), "proposal": json.loads(r[3]),
+            "confirmed": json.loads(r[4]) if r[4] else None, "status": r[5], "hold": r[6], "event_id": r[7]}
+
+
+def _raw_for(raw, key):
+    """확인표 원문값 칸: 원문에서 그 칸에 해당하는 값."""
+    m = re.match(r"^(원문품목|품목|수량|단위|단가)(\d+)$", key)
+    if m:
+        items = raw.get("품목들")
+        if items is None:
+            return raw.get(key)
+        i = int(m.group(2)) - 1
+        if i >= len(items) or m.group(1) == "단가":
+            return None
+        return {"원문품목": items[i]["원문"], "품목": items[i]["품명"], "수량": items[i]["수량"],
+                "단위": items[i]["단위"]}[m.group(1)]
+    alias = {"지급상대": "지급", "청구상대": "청구", "수요처": "상대", "문서상업체": "문서상업체"}
+    return raw.get(key, raw.get(alias.get(key, ""), None))
+
+
+def table(c, key, changes=None):
+    """확인표: 칸 | 원문값 | 제안값 | 확정값. 바꾼 칸은 *, 비어 있는 핵심값은 ! 로 표시한다."""
+    d = _doc(c, key)
+    final = dict(d["confirmed"] or d["proposal"])
+    final.update(changes or {})
+    keys = list(dict.fromkeys(list(d["proposal"]) + list(final)))
+    show = lambda v: "" if v is None else (f"{v:,.0f}" if isinstance(v, float) and v.is_integer() and abs(v) >= 1000 else str(v))
+    missing = set(missing_keys(final))
+    rows = [("칸", "원문값", "제안값", "확정값")]
+    for k in keys:
+        mark = "*" if final.get(k) != d["proposal"].get(k) else ("!" if k in missing else "")
+        rows.append((mark + k, show(_raw_for(d["raw"], k)), show(d["proposal"].get(k)), show(final.get(k))))
+    w = [max(len(r[i]) for r in rows) for i in range(3)]
+    out = [f"증빙 {key} · {d['source']} · {d['status']}" + (f" ({d['hold']})" if d["hold"] else "")]
+    out += [" | ".join(r[i].ljust(w[i]) if i < 3 else r[i] for i in range(4)) for r in rows]
+    if missing:
+        out.append("핵심값 미확정 → 장부 반영 보류: " + ", ".join(sorted(missing)))
+    return "\n".join(out)
+
+
+def lines_of(v):
+    n = 1
+    while f"품목{n}" in v or f"수량{n}" in v:
+        yield n
+        n += 1
+
+
+def missing_keys(v):
+    kind = v.get("거래종류")
+    if kind not in REQUIRED:
+        return ["거래종류"]
+    miss = [k for k in REQUIRED[kind] if not v.get(k)]
+    for i in lines_of(v):
+        miss += [f"{k}{i}" for k in ("품목", "수량") if v.get(f"{k}{i}") in (None, "")]
+        if kind == "매입" and v.get(f"단가{i}") is None and v.get("결제금액") is None:
+            miss.append(f"단가{i}")
+    if not list(lines_of(v)):
+        miss.append("품목1")
+    return miss
+
+
+# -- 3. 확정 · 반영 -----------------------------------------------------------------
+def confirm(c, key, changes=None, link_event=None, hold=None):
+    """확인표를 확정한다. 반환: 반영 결과(추가·삭제된 줄 수). 핵심값이 비면 보류로 남기고 반영하지 않는다."""
+    d = _doc(c, key)
+    with c:
+        if hold:
+            c.execute("UPDATE doc SET status='보류', hold_reason=? WHERE id=?", (hold, d["id"]))
+            return {"status": "보류", "hold": hold}
+        if link_event:     # 사용자가 같은 거래로 확인한 원문: 증빙만 연결하고 장부는 건드리지 않는다
+            c.execute("UPDATE doc SET status='확정', hold_reason=NULL, event_id=?, confirmed=? WHERE id=?",
+                      (link_event, json.dumps(d["confirmed"] or d["proposal"], ensure_ascii=False), d["id"]))
+            return {"status": "확정", "event_id": link_event, "linked": True, **_zero()}
+        final = dict(d["confirmed"] or d["proposal"])
+        final.update(changes or {})
+        miss = missing_keys(final)
+        c.execute("UPDATE doc SET confirmed=? WHERE id=?", (json.dumps(final, ensure_ascii=False), d["id"]))
+        if miss:
+            reason = "핵심값 미확정: " + ", ".join(miss)
+            c.execute("UPDATE doc SET status='보류', hold_reason=? WHERE id=?", (reason, d["id"]))
+            return {"status": "보류", "hold": reason}
+        ev = d["event_id"] or find_event(c, final)
+        if ev:     # 이미 있는 거래: 이번 증빙에 없는 값(빈칸)은 기존 확정값을 지우지 않는다
+            base = _event_values(c, ev, d["id"])
+            final = {**base, **{k: x for k, x in final.items() if x not in (None, "")}}
+            miss = missing_keys(final)
+            if miss:
+                raise ValueError("핵심값 미확정: " + ", ".join(miss))
+        ev, rep = post(c, ev, final, key)
+        c.execute("UPDATE doc SET status='확정', hold_reason=NULL, event_id=? WHERE id=?", (ev, d["id"]))
+        return {"status": "확정", "event_id": ev, **rep}
+
+
+def _event_values(c, ev, except_doc):
+    """거래에 이미 연결된 증빙 중 가장 최근 확정값."""
+    r = c.execute("SELECT confirmed FROM doc WHERE event_id=? AND id<>? AND status='확정' AND confirmed IS NOT NULL"
+                  " ORDER BY id DESC LIMIT 1", (ev, except_doc)).fetchone()
+    return json.loads(r[0]) if r else {}
+
+
+def _zero():
+    return {"moves_added": 0, "moves_removed": 0, "money_added": 0, "money_removed": 0, "settle_added": 0}
+
+
+def counterparty(v):
+    return v.get("지급상대") if v["거래종류"] == "매입" else v.get("청구상대")
+
+
+def find_event(c, v):
+    """같은 거래 = 같은 종류·상대·전표(송장)번호. 번호가 없으면 새 거래로 본다(별도 배차는 각각 유지)."""
+    if not v.get("전표번호"):
+        return None
+    r = c.execute("SELECT e.id FROM event e JOIN party p ON p.id=e.party_id WHERE e.kind=? AND e.no=? AND p.name=?",
+                  (v["거래종류"], v["전표번호"], counterparty(v))).fetchone()
+    return r[0] if r else None
+
+
+def base_qty(c, code, qty, unit):
+    _, _, _, bu, conv = item_row(c, code)
+    if not unit or unit == bu:
+        return qty
+    f = json.loads(conv or "{}").get(unit)
+    return qty * f if f else None
+
+
+def desired(c, v, site):
+    """확정값이 뜻하는 가치 이동과 돈."""
+    moves, money, settle = [], [], None
+    kind, cp = v["거래종류"], party_id(c, counterparty(v), "지급상대" if v["거래종류"] == "매입" else "채무자")
+    for i in lines_of(v):
+        code, qty, unit, price = v[f"품목{i}"], float(v[f"수량{i}"]), v.get(f"단위{i}"), v.get(f"단가{i}")
+        ensure_item(c, code, v.get(f"원문품목{i}"))
+        typ = item_row(c, code)[2]
+        stocked = typ not in ("SUB", "CHG", "S")             # 부자재·용역·비용은 재고 이동 없음
+        if kind == "매입":
+            if stocked:
+                moves.append((code, qty, unit or "", base_qty(c, code, qty, unit), f"supplier:{cp}", "factory",
+                              "KPP" if typ == "RNT" else "own"))
+            if price is not None:
+                amt = round(qty * float(price))
+            else:                                           # 결제금액만 있는 구매(카드 등)
+                amt = float(v["결제금액"]) if len(list(lines_of(v))) == 1 else 0
+            vat = round(amt * 0.1) if v.get("부가세") == "별도" else 0
+            money.append((cp, "AP", code, qty, price, "확정", None, amt, vat, v.get("지급예정일"), v.get("결제수단")))
+        else:
+            if stocked:
+                moves.append((code, qty, unit or "", base_qty(c, code, qty, unit), "factory", f"site:{site}", "own"))
+            if code == "PLT.KPP":
+                continue
+            state, pending = ("확정", None) if price is not None else ("미결", "단가")
+            amt = round(qty * float(price)) if price is not None else 0
+            money.append((cp, "AR", code, qty, price, state, pending, amt, round(amt * 0.1), v.get("청구예정일"), None))
+    if kind == "출하" and v.get("KPP실출하"):
+        moves.append(("PLT.KPP", float(v["KPP실출하"]), "EA", float(v["KPP실출하"]), "factory", f"site:{site}", "KPP"))
+    if kind == "매입" and v.get("지급상태") == "완료":
+        settle = (v.get("결제일") or v["업무일"], v.get("결제수단"))
+    return moves, money, settle
+
+
+def post(c, ev, v, key):
+    site = site_id(c, v["청구상대"], v["수요처"], v["현장"], v.get("현장담당")) if v["거래종류"] == "출하" else None
+    cp = party_id(c, counterparty(v))
+    if ev is None:
+        ev = c.execute("INSERT INTO event(no,date,kind,party_id,site_id,source,memo) VALUES (?,?,?,?,?,?,?)",
+                       (v.get("전표번호"), v["업무일"], v["거래종류"], cp, site, key,
+                        " ".join(f"{k} {v[k]}" for k in ("차량",) if v.get(k)))).lastrowid
+    else:
+        c.execute("UPDATE event SET no=?, date=?, party_id=?, site_id=? WHERE id=?",
+                  (v.get("전표번호"), v["업무일"], cp, site, ev))
+    moves, money, settle = desired(c, v, site)
+    rep = _zero()
+    # 가치 이동: 바뀐 줄만 지우고 더한다. 청구 정보만 고치면 재고는 그대로다
+    have = {}
+    for mid, *t in c.execute("SELECT id, item_code, qty, unit, base_qty, from_loc, to_loc, owner FROM move WHERE event_id=?", (ev,)):
+        have.setdefault(tuple(t), []).append(mid)
+    want = Counter(tuple(m) for m in moves)
+    for t, ids in have.items():
+        extra = len(ids) - want.get(t, 0)
+        for mid in ids[:max(extra, 0)]:
+            c.execute("DELETE FROM move WHERE id=?", (mid,)); rep["moves_removed"] += 1
+    for t, n in want.items():
+        for _ in range(n - len(have.get(t, []))):
+            c.execute("INSERT INTO move(event_id,item_code,qty,unit,base_qty,from_loc,to_loc,owner) VALUES (?,?,?,?,?,?,?,?)",
+                      (ev, *t)); rep["moves_added"] += 1
+    # 돈: 완결 기록이 없는 줄만 맞춘다
+    cols = "party_id, dir, item_code, qty, unit_price, price_state, pending, amount, vat, due, method"
+    have = {}
+    for mid, *t in c.execute(f"SELECT id, {cols} FROM money WHERE event_id=?", (ev,)):
+        have.setdefault(tuple(t), []).append(mid)
+    want = Counter(tuple(m) for m in money)
+    for t, ids in have.items():
+        for mid in ids[:max(len(ids) - want.get(t, 0), 0)]:
+            if c.execute("SELECT 1 FROM settle WHERE money_id=? AND NOT cancelled", (mid,)).fetchone():
+                raise ValueError(f"완결된 돈 줄은 고칠 수 없습니다(money {mid}). 완결 취소 후 다시 확정하세요.")
+            c.execute("DELETE FROM money WHERE id=?", (mid,)); rep["money_removed"] += 1
+    for t, n in want.items():
+        for _ in range(n - len(have.get(t, []))):
+            c.execute(f"INSERT INTO money(event_id,{cols}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (ev, *t))
+            rep["money_added"] += 1
+    if settle:
+        for mid, total in c.execute("SELECT id, amount+vat FROM money WHERE event_id=? AND dir='AP'", (ev,)).fetchall():
+            if not c.execute("SELECT 1 FROM settle WHERE money_id=? AND NOT cancelled", (mid,)).fetchone():
+                c.execute("INSERT INTO settle(money_id,date,amount,method,memo) VALUES (?,?,?,?,?)",
+                          (mid, settle[0], total, settle[1], "확정 시 결제 완료")); rep["settle_added"] += 1
+    return ev, rep
+
+
+# -- 4. 거래 상세 --------------------------------------------------------------------
+def detail(c, ev):
+    """거래 상세를 몇 줄의 문장으로."""
+    e = c.execute("SELECT e.kind, e.date, e.no, p.name, e.site_id FROM event e LEFT JOIN party p ON p.id=e.party_id"
+                  " WHERE e.id=?", (ev,)).fetchone()
+    if not e:
+        return f"거래 {ev} 없음"
+    kind, date, no, party, site = e
+    out = [f"거래 {ev} · {kind} · {date}" + (f" · 번호 {no}" if no else "") + f" · {party}"]
+    if site:
+        b, pj, s, ct = c.execute("SELECT pb.name, pj.name, s.name, s.contact FROM site s JOIN project pj ON pj.id=s.project_id"
+                                 " JOIN party pb ON pb.id=pj.bill_party_id WHERE s.id=?", (site,)).fetchone()
+        out.append(f"출하처: {b} / {pj} / {s}" + (f" · 현장담당 {ct}" if ct else ""))
+    docs = c.execute("SELECT doc_key, source FROM doc WHERE event_id=? ORDER BY id", (ev,)).fetchall()
+    out.append("증빙: " + ", ".join(f"{k} ({s})" for k, s in docs))
+    acct = [json.loads(x)["계정"] for (x,) in c.execute("SELECT confirmed FROM doc WHERE event_id=? AND confirmed IS NOT NULL", (ev,))
+            if json.loads(x).get("계정")]
+    if acct:
+        out.append(f"계정: {acct[-1]}")
+    sign = {"매입": "+", "출하": "−"}[kind]
+    for code, name, typ, qty, unit, bq, bu, owner in c.execute(
+            "SELECT m.item_code, i.name, i.type, m.qty, m.unit, m.base_qty, i.base_unit, m.owner FROM move m"
+            " JOIN item i ON i.code=m.item_code WHERE m.event_id=? ORDER BY m.id", (ev,)):
+        own = f" (소유 {owner})" if owner != "own" else ""
+        out.append(f"품목: {name} ({code}) {qty:g} {unit or bu} → 공장 재고 {sign}{bq:,.6g} {bu}{own}")
+    for code, name, qty in c.execute(
+            "SELECT m.item_code, i.name, m.qty FROM money m JOIN item i ON i.code=m.item_code WHERE m.event_id=?"
+            " AND NOT EXISTS (SELECT 1 FROM move x WHERE x.event_id=m.event_id AND x.item_code=m.item_code)", (ev,)):
+        out.append(f"품목: {name} ({code}) {qty:g} → 재고 이동 없음(재고 관리 제외)")
+    if kind == "출하" and not c.execute("SELECT 1 FROM move WHERE event_id=? AND item_code='PLT.KPP'", (ev,)).fetchone():
+        out.append("KPP 팔레트: 실출하 개수 확인 대기(상차 기록)")
+    for mid, d, name, amt, vat, due, state, pending, method in c.execute(
+            "SELECT m.id, m.dir, p.name, m.amount, m.vat, m.due, m.price_state, m.pending, m.method FROM money m"
+            " LEFT JOIN party p ON p.id=m.party_id WHERE m.event_id=? ORDER BY m.id", (ev,)):
+        paid = c.execute("SELECT COALESCE(SUM(amount),0), MAX(date), MAX(method) FROM settle WHERE money_id=? AND NOT cancelled",
+                         (mid,)).fetchone()
+        st = "완료" if paid[0] >= amt + vat - 0.5 else ("일부 완료" if paid[0] else "미결")
+        word = "채권" if d == "AR" else "채무"
+        line = f"{word}: {name} {amt:,.0f}원" + (f" + 부가세 {vat:,.0f}원" if vat else "") + f" · {st}"
+        if st == "완료":
+            line += f" ({paid[1]} {paid[2] or ''})".rstrip()
+        elif due:
+            line += f" · 예정일 {due}"
+        if state == "미결":
+            line += f" · 단가 미결({pending})"
+        out.append(line)
+    return "\n".join(out)
+
+
+# -- CLI ---------------------------------------------------------------------------
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="ETM 기록 → 확인표 → 저장 → 거래 상세")
+    ap.add_argument("--db", required=True, help="시험용 SQLite 경로(없으면 새로 만든다)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("receive", help="DEX 결과 붙여넣기 또는 직접입력(JSON)")
+    s.add_argument("--key", required=True)
+    s.add_argument("--dex", help="DEX v0.3 처리결과 한 줄 (- 이면 표준입력)")
+    s.add_argument("--json", help="직접입력 값 JSON")
+    s.add_argument("--source", default=None)
+    s = sub.add_parser("table", help="확인표 보기")
+    s.add_argument("--key", required=True)
+    s = sub.add_parser("confirm", help="확정(바뀐 칸만 --set 칸=값)")
+    s.add_argument("--key", required=True)
+    s.add_argument("--set", action="append", default=[], metavar="칸=값")
+    s.add_argument("--link", type=int, help="같은 거래로 확인한 원문: 거래 번호에 증빙만 연결")
+    s.add_argument("--hold", help="보류 사유")
+    s = sub.add_parser("show", help="거래 상세")
+    s.add_argument("event", type=int)
+    a = ap.parse_args(argv)
+    c = connect(a.db)
+    if a.cmd == "receive":
+        dex = sys.stdin.read().strip() if a.dex == "-" else a.dex
+        with c:
+            receive(c, a.key, dex, a.source or ("직접입력" if a.json else "DEX v0.3"),
+                    json.loads(a.json) if a.json else None)
+        print(table(c, a.key))
+    elif a.cmd == "table":
+        print(table(c, a.key))
+    elif a.cmd == "confirm":
+        ch = {}
+        for kv in a.set:
+            k, _, val = kv.partition("=")
+            try:
+                ch[k] = json.loads(val)
+            except ValueError:
+                ch[k] = val
+        r = confirm(c, a.key, ch, a.link, a.hold)
+        print(json.dumps(r, ensure_ascii=False))
+        if r.get("event_id"):
+            print(detail(c, r["event_id"]))
+    elif a.cmd == "show":
+        print(detail(c, a.event))
+
+
+if __name__ == "__main__":
+    main()

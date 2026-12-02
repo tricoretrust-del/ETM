@@ -86,6 +86,20 @@ CREATE TABLE settle (               -- 완결 기록 (부분 허용, 취소는 �
     cancelled INTEGER NOT NULL DEFAULT 0
 );
 
+-- 증빙과 확인표 (기록 단계) -------------------------------------------------------
+CREATE TABLE doc (                  -- 증빙 1건: DEX 원문·직접입력·시트 행. 확인표(원문·제안·확정)를 함께 둔다
+    id INTEGER PRIMARY KEY,
+    doc_key TEXT NOT NULL UNIQUE,   -- 같은 증빙 판별 (예: 'DEX 2026.11.11#2', '3.출고!3561-3562')
+    source TEXT NOT NULL,           -- DEX v0.3 / 직접입력 / 시트
+    raw TEXT NOT NULL,              -- 원문 그대로
+    raw_values TEXT NOT NULL DEFAULT '{}',   -- 원문에서 읽은 값 (확인표의 원문값)
+    proposal TEXT NOT NULL DEFAULT '{}',     -- 제안값 (기준정보·과거 확정 거래로 채운 값)
+    confirmed TEXT,                 -- 확정값 (사용자 확인 후). NULL = 아직 확인 전
+    status TEXT NOT NULL DEFAULT '확인 대기' CHECK (status IN ('확인 대기','보류','확정')),
+    hold_reason TEXT,               -- 보류 사유 (핵심값 미확정, 귀속 미확정 등)
+    event_id INTEGER REFERENCES event(id)    -- 확정되면 연결된 거래. 한 거래에 증빙 여러 건 가능
+);
+
 -- 이관 시험 기록 (보관 구조의 일부가 아니라, 들어가지 못한 줄의 목록) -------------------
 CREATE TABLE issue (
     id INTEGER PRIMARY KEY,

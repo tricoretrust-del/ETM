@@ -1,0 +1,176 @@
+"""착수 지시서의 통과 기준 세 사례를 시험용 DB에서 재현한다.
+
+실행: python3 -m core.entry_demo --db /tmp/etm_entry.db     (DB는 새로 만든다)
+
+입력은 ETM.MAIN LOG 탭의 DEX v0.3 실제 데이터와 GEO 통합관리 최신본 3.출고 행이다.
+전화번호는 가렸다(판독 결과의 다른 값은 그대로).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+from . import entry as E
+
+# 기준정보 (ETM.MAT, SKU). 성신 SDC08은 성신에 한정한 별칭이다
+ITEMS = [
+    ("MAT.AGG.SIL4", "규사#4", "MAT", "KG", {"TON": 1000}, ["규사#4", "규사 4호", "SLC4", "성신:SDC08"]),
+    ("P.ILP.I80N.RED", "소형고압 I80T 레드", "P", "M2", {}, []),
+    ("P.ILP.I80N.GRY", "소형고압 I80T 그레이", "P", "M2", {}, []),
+    ("PLT.KPP", "KPP 팔레트 P10", "RNT", "EA", {}, ["P10"]),
+]
+
+DEX = {
+    # DATA.거래 2026.11.11 탭 2번째 (LOG: DEX 2026.11.11 탭 2번째 · 성신 규사 4호)
+    "DEX 2026.11.11#2": "DEX v0.3 처리결과: [원자재 매입 · 거래명세서] 돈 채무 · 가치 소모 | 업무일 2026-11-11(입고일) | "
+                        "번호 20261110100448478737 26 | 문서 주식회사 성 신 → 상대 성신 | 지급 성신 | SDC08 30.33톤 | 차량 2618 | "
+                        "기사 010-****-5973 | 확인: 품목1 SKU 확인, 번호 확인, 차량번호 확인",
+    # DATA.거래 2026.11.10 탭 1번째: 20261110-02 귀속 미확정 (LOG: 11/10 탭 1번째)
+    "DEX 2026.11.10#1": "DEX v0.3 처리결과: [판단 불가 · 거래명세서] 돈 해당없음 · 가치 해당없음 | 근거: 블록·팔레트 품목의 명세서이나 "
+                        "발행처가 우리 회사가 아니고, 수요처(주식회사 수지씨엔에스)가 출하 이력에 없어 우리 출하로 단정 불가. | "
+                        "업무일 2026-11-10(거래일) | 상대 주식회사 수지씨엔에스 | 현장 평택시 송탄로 170 (롯데캐슬아파트) | "
+                        "현장담당 010-****-7021 | 인터로킹블록 보통 / 200*100*80T 200*100*80T 169 | 팔레트 13EA | 기사 010-****-9869",
+    # DATA.거래 2026.11.10 탭 2번째 (LOG: 11/10 탭 2번째 · 출고 시트 3561~3562행 연결 사용자 확정)
+    "DEX 2026.11.10#2": "DEX v0.3 처리결과: [출하 · 거래명세서] 돈 채권 · 가치 판매한 것 | 업무일 2026-11-10(상차일) | "
+                        "문서 주식회사 그린더블에스 → 상대 주식회사 수지씨엔에스 | 현장 용인시 송담로 170 (롯데캐슬아파트) | "
+                        "현장담당 010-****-7021 | 인터로킹블록 200*100*80T → P.ILP.I80N.RED 169m2 | 파레트상차 13EA | 팔레트 13 | "
+                        "차량 1824 | 기사 010-****-8820",
+    # DATA.거래 2026.11.16 탭 1·2번째 (LOG 25 지마켓 벽시계)
+    "DEX 2026.11.16#1": "DEX v0.3 처리결과: [부자재·소모품 매입 · 기타] 돈 해당없음 · 가치 소모 | 업무일 2026-11-16(결제일) | "
+                        "번호 1727189869 | 상대 주식회사 지마켓 | 지급 주식회사 지마켓 | 와이마 무소음 벽시계 사무실 거실 교실 인테리어 국산 원형 | "
+                        "확인: 품목1 수량 입력",
+    "DEX 2026.11.16#2": "DEX v0.3 처리결과: [부자재·소모품 매입 · 기타] 돈 채무 · 가치 소모 | 상대 (주)에스에스지닷컴 | "
+                        "지급 (주)에스에스지닷컴 | 와이드 무소음 벽시계 사무실 거실 교실 인테리어 국산 원형 | 확인: 업무일 입력, 품목1 수량 입력",
+}
+
+SITE = "평택시 송탄로 170 (롯데캐슬아파트)"
+# GEO.통합관리.ETM.최신.xlsx 3.출고 3561~3564행 (송장 팔레트 13은 포장 예상량이라 KPP 실출하로 쓰지 않는다)
+SHEET = {
+    "3.출고!3561-3562": {"거래종류": "출하", "업무일": "2026-11-10", "전표번호": "20261110-01", "청구상대": "반석건업",
+                         "수요처": "수지씨엔에스", "현장": SITE, "차량": "1824", "품목1": "P.ILP.I80N.RED", "수량1": 169,
+                         "단위1": "M2", "단가1": 7300, "송장팔레트": 13, "KPP실출하": None, "청구예정일": "2026-12-31"},
+    "3.출고!3563-3564": {"거래종류": "출하", "업무일": "2026-11-10", "전표번호": "20261110-02", "청구상대": "반석건업",
+                         "수요처": "수지씨엔에스", "현장": SITE, "차량": "7107", "품목1": "P.ILP.I80N.GRY", "수량1": 169,
+                         "단위1": "M2", "단가1": 7300, "송장팔레트": 13, "KPP실출하": None, "청구예정일": "2026-12-31"},
+}
+
+
+def seed(c):
+    with c:
+        for code, name, typ, unit, conv, al in ITEMS:
+            c.execute("INSERT OR IGNORE INTO item(code,name,type,base_unit,conv,aliases) VALUES (?,?,?,?,?,?)",
+                      (code, name, typ, unit, json.dumps(conv), json.dumps(al, ensure_ascii=False)))
+
+
+def stock(c, code):
+    return c.execute("SELECT COALESCE(SUM(CASE WHEN to_loc='factory' THEN base_qty ELSE 0 END)"
+                     " - SUM(CASE WHEN from_loc='factory' THEN base_qty ELSE 0 END),0) FROM move WHERE item_code=?",
+                     (code,)).fetchone()[0]
+
+
+def money_of(c, ev):
+    return [(d, p, amt, vat, "완료" if s else "미결", m) for d, p, amt, vat, s, m in c.execute(
+        "SELECT m.dir, p.name, m.amount, m.vat, (SELECT COUNT(*) FROM settle s WHERE s.money_id=m.id AND NOT s.cancelled),"
+        " (SELECT s.method FROM settle s WHERE s.money_id=m.id) FROM money m JOIN party p ON p.id=m.party_id"
+        " WHERE m.event_id=? ORDER BY m.id", (ev,))]
+
+
+def run(db_path, log=print):
+    """세 사례를 처리하고 [(사례, 항목, 기대, 실제, 통과)]를 돌려준다."""
+    Path(db_path).unlink(missing_ok=True)
+    c = E.connect(db_path)
+    seed(c)
+    checks = []
+    ok = lambda case, what, exp, act: checks.append((case, what, exp, act, exp == act))
+
+    # 1. 성신 규사 4호 ---------------------------------------------------------------
+    k = "DEX 2026.11.11#2"
+    with c:
+        E.receive(c, k, DEX[k])
+    log(E.table(c, k, {"전표번호": "2026111010044847837 26", "단가1": 53000}))
+    r1 = E.confirm(c, k, {"전표번호": "2026111010044847837 26", "단가1": 53000})
+    ev1 = r1["event_id"]
+    log(E.detail(c, ev1))
+    ok("성신", "품목 매핑", "MAT.AGG.SIL4", json.loads(c.execute("SELECT confirmed FROM doc WHERE doc_key=?", (k,)).fetchone()[0])["품목1"])
+    ok("성신", "재고 증감(KG)", 30330.0, stock(c, "MAT.AGG.SIL4"))
+    ok("성신", "채무(상대·공급가·부가세·상태)", [("AP", "성신", 1607490.0, 160749.0, "미결", None)], money_of(c, ev1))
+    with c:
+        E.receive(c, k, DEX[k])                                    # 같은 증빙을 다시 받음
+    r1b = E.confirm(c, k)
+    with c:
+        E.receive(c, "DEX 2026.11.12#9 (재촬영)", DEX[k])          # 같은 전표를 다른 사진으로 다시 받음
+    r1c = E.confirm(c, "DEX 2026.11.12#9 (재촬영)", {"전표번호": "2026111010044847837 26", "단가1": 53000})
+    added = lambda r: r["moves_added"] + r["money_added"] + r["settle_added"]
+    ok("성신", "같은 증빙 재처리 추가 반영", 0, added(r1b))
+    ok("성신", "같은 전표 다른 증빙 추가 반영", 0, added(r1c))
+    ok("성신", "재처리 후 거래 수·재고", (1, 30330.0), (c.execute("SELECT COUNT(*) FROM event").fetchone()[0], stock(c, "MAT.AGG.SIL4")))
+
+    # 2. 수지씨엔에스 별도 배차 ---------------------------------------------------------
+    evs = {}
+    for k, v in SHEET.items():
+        with c:
+            E.receive(c, k, source="시트", values=v)
+        evs[v["전표번호"]] = E.confirm(c, k)["event_id"]
+    k = "DEX 2026.11.10#2"
+    with c:
+        E.receive(c, k, DEX[k])
+    fix = {"전표번호": "20261110-01", "청구상대": "반석건업", "현장": SITE}     # 사용자 확정(실제 납품지·시트 연결)
+    log(E.table(c, k, fix))
+    r2 = E.confirm(c, k, fix)
+    k0 = "DEX 2026.11.10#1"
+    with c:
+        E.receive(c, k0, DEX[k0])
+    E.confirm(c, k0, hold="20261110-02 귀속과 기사 연락처 정정 미확정")
+    log(E.table(c, k0))
+    ok("수지", "별도 배차 거래 수", 2, len(set(evs.values())))
+    ok("수지", "DEX 11/10#2 → 20261110-01 연결", evs["20261110-01"], r2["event_id"])
+    ok("수지", "DEX 11/10#2 추가 반영", 0, added(r2))
+    ok("수지", "DEX 11/10#1 상태", ("보류", None), c.execute("SELECT status, event_id FROM doc WHERE doc_key=?", (k0,)).fetchone())
+    ok("수지", "재고(레드·그레이 ㎡)", (-169.0, -169.0), (stock(c, "P.ILP.I80N.RED"), stock(c, "P.ILP.I80N.GRY")))
+    corr = [E.confirm(c, "3.출고!3561-3562", {"단가1": p}) for p in (7500, 7300)]    # 청구 정보만 정정 후 되돌림
+    ok("수지", "청구 정정 시 재고 이동 추가·삭제", [(0, 0), (0, 0)], [(r["moves_added"], r["moves_removed"]) for r in corr])
+    ok("수지", "청구 정정 시 채권 교체", [(1, 1), (1, 1)], [(r["money_added"], r["money_removed"]) for r in corr])
+    ok("수지", "정정 후 재고(레드 ㎡)", -169.0, stock(c, "P.ILP.I80N.RED"))
+    ok("수지", "20261110-01 채권", [("AR", "반석건업", 1233700.0, 123370.0, "미결", None)], money_of(c, evs["20261110-01"]))
+    for v in evs.values():
+        log(E.detail(c, v))
+
+    # 3. 지마켓 벽시계 ----------------------------------------------------------------
+    k = "DEX 2026.11.16#1"
+    with c:
+        E.receive(c, k, DEX[k])
+    fix = {"품목1": "SUB.벽시계", "원문품목1": "와이드 무소음 벽시계", "수량1": 2, "단위1": "EA",
+           "결제금액": 44240, "부가세": "포함", "계정": "복리후생"}
+    log(E.table(c, k, fix))
+    r3 = E.confirm(c, k, fix)
+    k2 = "DEX 2026.11.16#2"
+    with c:
+        E.receive(c, k2, DEX[k2])
+    r3b = E.confirm(c, k2, link_event=r3["event_id"])
+    ev3 = r3["event_id"]
+    log(E.detail(c, ev3))
+    ok("지마켓", "거래 1건에 연결된 원문", 2, c.execute("SELECT COUNT(*) FROM doc WHERE event_id=?", (ev3,)).fetchone()[0])
+    ok("지마켓", "SSG 원문 연결 추가 반영", 0, added(r3b))
+    ok("지마켓", "채무·결제", [("AP", "지마켓", 44240.0, 0.0, "완료", "NH기업카드")], money_of(c, ev3))
+    ok("지마켓", "수량", 2.0, c.execute("SELECT qty FROM money WHERE event_id=?", (ev3,)).fetchone()[0])
+    ok("지마켓", "재고 이동", 0, c.execute("SELECT COUNT(*) FROM move WHERE event_id=?", (ev3,)).fetchone()[0])
+    c.close()
+    return checks
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="통과 기준 세 사례 재현")
+    ap.add_argument("--db", default="etm_entry_test.db")
+    a = ap.parse_args(argv)
+    checks = run(a.db)
+    print("\n사례 | 항목 | 기대 | 실제 | 판정")
+    for case, what, exp, act, good in checks:
+        print(f"{case} | {what} | {exp} | {act} | {'통과' if good else '불일치'}")
+    bad = [x for x in checks if not x[4]]
+    print(f"\n{len(checks) - len(bad)}/{len(checks)} 통과")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
