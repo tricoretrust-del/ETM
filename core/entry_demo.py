@@ -12,6 +12,9 @@ import json
 from pathlib import Path
 
 from . import entry as E
+from . import workday as W
+
+FIX = Path(__file__).resolve().parent.parent / "tests" / "fixtures"
 
 # 기준정보 (ETM.MAT, SKU). 성신 SDC08은 성신에 한정한 별칭이다
 ITEMS = [
@@ -19,7 +22,10 @@ ITEMS = [
     ("P.ILP.I80N.RED", "소형고압 I80T 레드", "P", "M2", {}, []),
     ("P.ILP.I80N.GRY", "소형고압 I80T 그레이", "P", "M2", {}, []),
     ("PLT.KPP", "KPP 팔레트 P10", "RNT", "EA", {}, ["P10"]),
-]
+    ("P.PV.226N.GRY", "인조화강 226T.보통 그레이", "P", "M2", {}, []),
+] + [(code, name, "MAT", "KG", {"TON": 1000}, []) for code, name in (
+    ("MAT.CEM.OPC", "OPC"), ("MAT.CEM.WHC", "백시멘트"), ("MAT.AGG.RCA", "순환골재"), ("MAT.AGG.SAND", "모래"),
+    ("MAT.AGG.8MM", "8MM"), ("MAT.AGG.SIL5", "규사#5"), ("MAT.AGG.PLS", "미장사"), ("MAT.PIG.IVR", "아이보리 안료"))]
 
 DEX = {
     # DATA.거래 2026.11.11 탭 2번째 (LOG: DEX 2026.11.11 탭 2번째 · 성신 규사 4호)
@@ -155,6 +161,43 @@ def run(db_path, log=print):
     ok("지마켓", "채무·결제", [("AP", "지마켓", 44240.0, 0.0, "완료", "NH기업카드")], money_of(c, ev3))
     ok("지마켓", "수량", 2.0, c.execute("SELECT qty FROM money WHERE event_id=?", (ev3,)).fetchone()[0])
     ok("지마켓", "재고 이동", 0, c.execute("SELECT COUNT(*) FROM move WHERE event_id=?", (ev3,)).fetchone()[0])
+    # 4. 생산: 작업일보 하루치 (GEO 2026-08-13) ------------------------------------------
+    rcp = json.loads((FIX / "rcp_2026-12-02.json").read_text(encoding="utf-8"))
+    day = json.loads((FIX / "workday_G26.08.13.json").read_text(encoding="utf-8"))
+    with c:
+        W.load_recipe(c, rcp["values"], source=rcp["source"])
+        raw, prop = W.parse_workday(day["values"])
+        E.receive(c, "작업일보 G26.08.13", json.dumps(day["values"], ensure_ascii=False), "작업일보", prop, raw)
+    log(E.table(c, "작업일보 G26.08.13"))
+    r4 = E.confirm(c, "작업일보 G26.08.13")
+    ev4 = r4["event_id"]
+    log(E.detail(c, ev4))
+    mv = lambda: dict(c.execute("SELECT item_code, SUM(CASE WHEN to_loc='factory' THEN base_qty ELSE -base_qty END)"
+                                " FROM move WHERE event_id=? GROUP BY 1", (ev4,)).fetchall())
+    ok("생산", "완제품 재고 증가(㎡)", 530.0, mv().get("P.PV.226N.GRY"))
+    ok("생산", "원자재 차감(KG): OPC·순환골재·모래·규사#4",
+       (-9680.0, -33604.0, -13330.0, -6120.0),
+       tuple(mv().get(k) for k in ("MAT.CEM.OPC", "MAT.AGG.RCA", "MAT.AGG.SAND", "MAT.AGG.SIL4")))
+    ok("생산", "시트 RMC와 대조(톤, 소수 둘째)", (9.68, 33.60, 13.33, 6.12),
+       tuple(round(-mv()[k] / 1000, 2) for k in ("MAT.CEM.OPC", "MAT.AGG.RCA", "MAT.AGG.SAND", "MAT.AGG.SIL4")))
+    facts = {(n, code): q for n, code, q in c.execute("SELECT name, item_code, qty FROM fact WHERE event_id=?", (ev4,))}
+    ok("생산", "작업시간(가동·비가동·계획정지·오버타임)", (5.0, 1.0, 6.0, 5.0),
+       tuple(facts.get((n, None)) for n in ("작업시간(가동)", "작업시간(비가동)", "작업시간(계획정지)", "작업시간(오버타임)")))
+    ok("생산", "큐빙 기록(PL)", (31.0, 25.0), (facts.get(("큐빙", "P.PV.226N.GRY")), facts.get(("큐빙", None))))
+    ok("생산", "큐빙·작업시간의 재고 이동", 5, c.execute("SELECT COUNT(*) FROM move WHERE event_id=?", (ev4,)).fetchone()[0])
+    r4b = E.confirm(c, "작업일보 G26.08.13")                       # 같은 작업일보 다시 확정
+    with c:
+        E.receive(c, "작업일보 G26.08.13 (재입력)", json.dumps(day["values"], ensure_ascii=False), "작업일보", prop, raw)
+    r4c = E.confirm(c, "작업일보 G26.08.13 (재입력)")            # 같은 날 작업일보를 다시 입력
+    added4 = lambda r: r["moves_added"] + r["money_added"] + r["facts_added"]
+    ok("생산", "같은 작업일보 재처리 추가 반영", (0, 0), (added4(r4b), added4(r4c)))
+    ok("생산", "재입력 후 생산 거래 수·완제품", (1, 530.0),
+       (c.execute("SELECT COUNT(*) FROM event WHERE kind='생산'").fetchone()[0], mv().get("P.PV.226N.GRY")))
+    with c:                                                          # 나중에 RCP가 바뀌어도
+        c.execute("UPDATE recipe SET kg=999 WHERE mix_code='G.MX.11' AND item_code='MAT.CEM.OPC'")
+    r4d = E.confirm(c, "작업일보 G26.08.13")
+    ok("생산", "RCP 변경 후 재확정: 확정 당시 배합 유지", (0, 0, -9680.0),
+       (r4d["moves_added"], r4d["moves_removed"], mv().get("MAT.CEM.OPC")))
     c.close()
     return checks
 

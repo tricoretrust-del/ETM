@@ -11,11 +11,13 @@ CREATE TABLE item (                 -- 품목: 판매(P/C/S)·원자재(MAT)·�
     cost_kind TEXT,                 -- 고정 / 변동 / 운영
     aliases TEXT NOT NULL DEFAULT '[]'
 );
-CREATE TABLE recipe (               -- 배합: 1 MIX 당 원자재 KG (작업일보 RCP)
+CREATE TABLE recipe (               -- 배합: 1 MIX 당 원자재 KG (작업일보 RCP). 배합이 바뀌면 적용 시작일로 새 줄을 더한다
     mix_code TEXT NOT NULL,
     item_code TEXT NOT NULL REFERENCES item(code),
     kg REAL NOT NULL,
-    PRIMARY KEY (mix_code, item_code)
+    valid_from TEXT NOT NULL DEFAULT '',   -- 적용 시작일 ('' = 처음부터)
+    source TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (mix_code, item_code, valid_from)
 );
 CREATE TABLE party (                -- 상대: 청구처·수요처·공급처·운송사·임대사
     id INTEGER PRIMARY KEY,
@@ -84,6 +86,16 @@ CREATE TABLE settle (               -- 완결 기록 (부분 허용, 취소는 �
     method TEXT,
     memo TEXT NOT NULL DEFAULT '',
     cancelled INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE fact (                 -- 재고·돈을 바꾸지 않는 사건의 기록값: 생산팀 작업시간, 큐빙량, 가동 시간 등 (조회용)
+    id INTEGER PRIMARY KEY,
+    event_id INTEGER NOT NULL REFERENCES event(id),
+    name TEXT NOT NULL,             -- 작업시간(가동) / 작업시간(오버타임) / 큐빙 / 포장 팔레트 …
+    item_code TEXT,                 -- 관련 품목 (없으면 NULL)
+    qty REAL,
+    unit TEXT,
+    memo TEXT NOT NULL DEFAULT ''
 );
 
 -- 증빙과 확인표 (기록 단계) -------------------------------------------------------

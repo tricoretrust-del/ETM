@@ -50,7 +50,7 @@ class Entry(unittest.TestCase):
         D.run(self.db, log=lambda *_: None)          # 성신 규사#4 53,000원 확정 이력이 생긴다
         c = E.connect(self.db)
         with c:
-            c.execute("INSERT INTO item(code,name,type,base_unit,conv) VALUES ('MAT.AGG.SIL5','규사#5','MAT','KG','{\"TON\":1000}')")
+            c.execute("INSERT OR IGNORE INTO item(code,name,type,base_unit,conv) VALUES ('MAT.AGG.SIL5','규사#5','MAT','KG','{\"TON\":1000}')")
             E.receive(c, "next", D.DEX["DEX 2026.11.11#2"].replace("20261110100448478737 26", "N-2"))
         prop = E._doc(c, "next")["proposal"]
         self.assertEqual((prop["품목1"], prop["단가1"]), ("MAT.AGG.SIL4", 53000))      # 직전 확정 단가 제안
@@ -77,6 +77,30 @@ class Entry(unittest.TestCase):
         with c:
             E.receive(c, "k", D.DEX["DEX 2026.11.11#2"])
         self.assertEqual(E._doc(c, "k")["proposal"]["품목1"], "MAT.AGG.SIL4")
+
+    def test_workday_parse(self):
+        from core import workday as W
+        rows = json.load(open(os.path.join(os.path.dirname(__file__), "fixtures", "workday_G26.08.13.json")))["values"]
+        raw, p = W.parse_workday(rows)
+        self.assertEqual((p["업무일"], p["품목1"], p["수량1"]), ("2026-08-13", "P.PV.226N.GRY", 530))
+        self.assertEqual([(p[f"배합{i}"], p[f"MIX수{i}"]) for i in (1, 2)], [("G.MX.11", 31), ("G.MX.21", 18)])
+        self.assertEqual((p["가동시간"], p["비가동시간"], p["계획정지시간"]), (5.0, 1.0, 6.0))
+        self.assertIsNone(p["큐빙품목2"])                              # 구분 128T와 비고 226T가 다름 → 확인
+        self.assertEqual(W.spec_from("(PD) GEO226T.N", "226T.P.IVR"), (None, "충돌: 구분 226T.N / 비고 226T.P"))
+        self.assertIn("PLT.K 192", raw["칸"]["부자재 입고(별도 사건)"])
+
+    def test_production_without_recipe_holds(self):
+        from core import workday as W
+        c = E.connect(self.db)
+        D.seed(c)
+        rows = json.load(open(os.path.join(os.path.dirname(__file__), "fixtures", "workday_G26.08.13.json")))["values"]
+        raw, p = W.parse_workday(rows)
+        with c:
+            E.receive(c, "w", None, "작업일보", p, raw)
+        r = E.confirm(c, "w")                         # RCP를 넣지 않았다
+        self.assertEqual(r["status"], "보류")
+        self.assertIn("배합기준(G.MX.11)", r["hold"])
+        self.assertEqual(c.execute("SELECT COUNT(*) FROM move").fetchone()[0], 0)
 
 
 if __name__ == "__main__":

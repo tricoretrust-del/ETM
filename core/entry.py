@@ -37,7 +37,7 @@ UNIT = {"톤": "TON", "TON": "TON", "m2": "M2", "M2": "M2", "㎡": "M2", "m3": "
         "포": "BAG", "BAG": "BAG", "Bag": "BAG", "톤백": "BAG"}
 CARD_DEFAULT = {"지마켓": ("NH기업카드", "완료")}          # 사용자 확정: 지마켓 구매 기본값
 # 확인표의 핵심값. 비어 있으면 해당 장부 반영을 보류한다
-REQUIRED = {"매입": ["업무일", "지급상대"], "출하": ["업무일", "청구상대", "수요처", "현장"]}
+REQUIRED = {"매입": ["업무일", "지급상대"], "출하": ["업무일", "청구상대", "수요처", "현장"], "생산": ["업무일", "전표번호"]}
 LINE_KEYS = ("품목", "수량", "단위", "단가")
 
 
@@ -48,9 +48,14 @@ def connect(db_path):
     c = sqlite3.connect(db_path)
     if new:
         c.executescript(SCHEMA.read_text(encoding="utf-8"))
-    elif not c.execute("SELECT 1 FROM sqlite_master WHERE name='doc'").fetchone():
+    else:      # 이전 구조의 DB(이관 DB 등): 증빙·기록값 표와 배합 적용 시작일을 더한다
         ddl = SCHEMA.read_text(encoding="utf-8")
-        c.executescript(ddl[ddl.index("CREATE TABLE doc"):ddl.index("-- 이관 시험 기록")])
+        part = ddl[ddl.index("CREATE TABLE fact"):ddl.index("-- 이관 시험 기록")]
+        c.executescript(part.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "))
+        cols = [r[1] for r in c.execute("PRAGMA table_info(recipe)")]
+        for col in ("valid_from", "source"):
+            if col not in cols:
+                c.execute(f"ALTER TABLE recipe ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
     return c
 
 
@@ -249,14 +254,14 @@ def last_price(c, party, code):
     return r[0] if r else None
 
 
-def receive(c, doc_key, raw_text=None, source="DEX v0.3", values=None):
+def receive(c, doc_key, raw_text=None, source="DEX v0.3", values=None, raw_values=None):
     """증빙을 받는다. 같은 doc_key가 이미 있으면 그대로 둔다(재처리해도 새 증빙을 만들지 않음).
     values: 직접입력·시트 행처럼 이미 칸으로 된 값(원문값 = 제안값)."""
     r = c.execute("SELECT id FROM doc WHERE doc_key=?", (doc_key,)).fetchone()
     if r:
         return r[0]
     if values is not None:
-        raw_v, prop = values, dict(values)
+        raw_v, prop = (raw_values if raw_values is not None else values), dict(values)
         raw_text = raw_text or json.dumps(values, ensure_ascii=False)
     else:
         raw_v = parse_dex(raw_text)
@@ -278,6 +283,8 @@ def _doc(c, key):
 
 def _raw_for(raw, key):
     """확인표 원문값 칸: 원문에서 그 칸에 해당하는 값."""
+    if "칸" in raw:                     # 시트 원문(작업일보): 칸 이름으로 정리된 원문값
+        return raw["칸"].get(key)
     m = re.match(r"^(원문품목|품목|수량|단위|단가)(\d+)$", key)
     if m:
         items = raw.get("품목들")
@@ -309,7 +316,7 @@ def table(c, key, changes=None):
     """확인표: 칸 | 원문값 | 제안값 | 확정값. 바꾼 칸은 *, 비어 있는 핵심값은 ! 로 표시한다."""
     d = _doc(c, key)
     final = apply_changes(c, d["confirmed"] or d["proposal"], changes)
-    keys = list(dict.fromkeys(list(d["proposal"]) + list(final)))
+    keys = list(dict.fromkeys(list(d["proposal"]) + list(final) + [k for k in d["raw"].get("칸", {}) if k not in final]))
     show = lambda v: "" if v is None else (f"{v:,.0f}" if isinstance(v, float) and v.is_integer() and abs(v) >= 1000 else str(v))
     missing = set(missing_keys(final))
     rows = [("칸", "원문값", "제안값", "확정값")]
@@ -324,9 +331,9 @@ def table(c, key, changes=None):
     return "\n".join(out)
 
 
-def lines_of(v):
+def lines_of(v, item="품목", qty="수량"):
     n = 1
-    while f"품목{n}" in v or f"수량{n}" in v:
+    while f"{item}{n}" in v or f"{qty}{n}" in v:
         yield n
         n += 1
 
@@ -342,6 +349,10 @@ def missing_keys(v):
             miss.append(f"단가{i}")
     if not list(lines_of(v)):
         miss.append("품목1")
+    if kind == "생산":
+        miss += [f"MIX수{i}" for i in lines_of(v, "배합", "MIX수") if v.get(f"MIX수{i}") in (None, "")]
+        miss += [f"투입품목{i}" for i in lines_of(v, "투입품목", "투입수량") if not v.get(f"투입품목{i}")]
+        miss += [f"배합기준({m})" for m in v.get("배합없음", [])]
     return miss
 
 
@@ -358,6 +369,8 @@ def confirm(c, key, changes=None, link_event=None, hold=None):
                       (link_event, json.dumps(d["confirmed"] or d["proposal"], ensure_ascii=False), d["id"]))
             return {"status": "확정", "event_id": link_event, "linked": True, **_zero()}
         final = apply_changes(c, d["confirmed"] or d["proposal"], changes)
+        if final.get("거래종류") == "생산":
+            snap_recipe(c, final)
         miss = missing_keys(final)
         c.execute("UPDATE doc SET confirmed=? WHERE id=?", (json.dumps(final, ensure_ascii=False), d["id"]))
         if miss:
@@ -371,11 +384,51 @@ def confirm(c, key, changes=None, link_event=None, hold=None):
             miss = missing_keys(final)
             if miss:
                 raise ValueError("핵심값 미확정: " + ", ".join(miss))
+        warn = overlap(c, final, ev)
         ev, rep = post(c, ev, final, key)
+        if warn:
+            rep["주의"] = warn
         for i in lines_of(final):      # DEX가 판독한 원문 품명도 기억한다(다음 판독에 같은 표기로 나온다)
             remember_alias(c, final[f"품목{i}"], d["proposal"].get(f"원문품목{i}"), counterparty(final))
         c.execute("UPDATE doc SET status='확정', hold_reason=NULL, event_id=? WHERE id=?", (ev, d["id"]))
         return {"status": "확정", "event_id": ev, **rep}
+
+
+def overlap(c, v, ev=None):
+    """생산: 같은 날 다른 원천(시트 이관의 4.생산매입·2.비용 원가용)으로 들어온 생산·사용 기록. 같은 생산을 두 번 셀 위험."""
+    if v.get("거래종류") != "생산":
+        return []
+    return [f"{src} {kind} {code} {qty:g}{unit}" for src, kind, code, qty, unit in c.execute(
+        "SELECT e.source, e.kind, m.item_code, m.qty, m.unit FROM event e JOIN move m ON m.event_id=e.id"
+        " WHERE e.date=? AND e.kind IN ('생산','사용') AND e.id<>? AND e.source NOT IN (SELECT doc_key FROM doc)",
+        (v["업무일"], ev or -1))]
+
+
+def recipe_on(c, mix, date):
+    """그날 적용한 배합: 적용 시작일이 생산일 이전인 것 중 가장 늦은 것."""
+    r = c.execute("SELECT MAX(valid_from) FROM recipe WHERE mix_code=? AND valid_from<=?", (mix, date)).fetchone()
+    if r[0] is None:
+        return None
+    return {code: kg for code, kg in c.execute("SELECT item_code, kg FROM recipe WHERE mix_code=? AND valid_from=?",
+                                                (mix, r[0]))}
+
+
+def snap_recipe(c, v):
+    """확정할 때 그날의 배합을 확정값에 함께 남긴다. 나중에 RCP가 바뀌어도 이 생산의 차감량은 바뀌지 않는다."""
+    snap, none = dict(v.get("배합기준") or {}), []
+    for i in lines_of(v, "배합", "MIX수"):
+        mix = v.get(f"배합{i}")
+        if mix and mix not in snap:
+            r = recipe_on(c, mix, v["업무일"])
+            if r:
+                snap[mix] = r
+            else:
+                none.append(mix)
+    v["배합기준"] = snap
+    if none:
+        v["배합없음"] = none
+    else:
+        v.pop("배합없음", None)
 
 
 def _event_values(c, ev, except_doc):
@@ -386,17 +439,20 @@ def _event_values(c, ev, except_doc):
 
 
 def _zero():
-    return {"moves_added": 0, "moves_removed": 0, "money_added": 0, "money_removed": 0, "settle_added": 0}
+    return {"moves_added": 0, "moves_removed": 0, "money_added": 0, "money_removed": 0, "settle_added": 0, "facts_added": 0}
 
 
 def counterparty(v):
-    return v.get("지급상대") if v["거래종류"] == "매입" else v.get("청구상대")
+    return {"매입": v.get("지급상대"), "출하": v.get("청구상대")}.get(v["거래종류"])
 
 
 def find_event(c, v):
     """같은 거래 = 같은 종류·상대·전표(송장)번호. 번호가 없으면 새 거래로 본다(별도 배차는 각각 유지)."""
     if not v.get("전표번호"):
         return None
+    if v["거래종류"] == "생산":       # 생산 = 같은 라인·날짜의 작업일보 하나
+        r = c.execute("SELECT id FROM event WHERE kind='생산' AND no=?", (v["전표번호"],)).fetchone()
+        return r[0] if r else None
     r = c.execute("SELECT e.id FROM event e JOIN party p ON p.id=e.party_id WHERE e.kind=? AND e.no=? AND p.name=?",
                   (v["거래종류"], v["전표번호"], counterparty(v))).fetchone()
     return r[0] if r else None
@@ -411,7 +467,9 @@ def base_qty(c, code, qty, unit):
 
 
 def desired(c, v, site):
-    """확정값이 뜻하는 가치 이동과 돈."""
+    """확정값이 뜻하는 가치 이동과 돈, 기록값."""
+    if v["거래종류"] == "생산":
+        return production(c, v)
     moves, money, settle = [], [], None
     kind, cp = v["거래종류"], party_id(c, counterparty(v), "지급상대" if v["거래종류"] == "매입" else "채무자")
     for i in lines_of(v):
@@ -442,7 +500,37 @@ def desired(c, v, site):
         moves.append(("PLT.KPP", float(v["KPP실출하"]), "EA", float(v["KPP실출하"]), "factory", f"site:{site}", "KPP"))
     if kind == "매입" and v.get("지급상태") == "완료":
         settle = (v.get("결제일") or v["업무일"], v.get("결제수단"))
-    return moves, money, settle
+    return moves, money, settle, []
+
+
+def production(c, v):
+    """생산 1건: 완제품 증가(성형량), 배합 × MIX 수만큼 원자재 차감, 직접 투입 원자재 차감.
+    작업시간·큐빙·포장 팔레트는 기록값(재고·돈 변화 없음)."""
+    moves, facts = [], []
+    for i in lines_of(v):
+        code, qty, unit = v[f"품목{i}"], float(v[f"수량{i}"]), v.get(f"단위{i}")
+        ensure_item(c, code, v.get(f"원문품목{i}"))
+        moves.append((code, qty, unit or "", base_qty(c, code, qty, unit), "production", "factory", "own"))
+    use = Counter()
+    for i in lines_of(v, "배합", "MIX수"):
+        n = float(v[f"MIX수{i}"])
+        for code, kg in v["배합기준"][v[f"배합{i}"]].items():
+            use[code] += kg * n
+    for i in lines_of(v, "투입품목", "투입수량"):
+        code = find_item(c, v[f"투입품목{i}"]) or v[f"투입품목{i}"]
+        ensure_item(c, code, v.get(f"투입원문{i}"))
+        use[code] += base_qty(c, code, float(v[f"투입수량{i}"]), v.get(f"투입단위{i}")) or 0
+    for code, kg in sorted(use.items()):
+        moves.append((code, round(kg, 6), "KG", round(kg, 6), "factory", "consumed", "own"))
+    for key, name, unit in (("가동시간", "작업시간(가동)", "HR"), ("비가동시간", "작업시간(비가동)", "HR"),
+                            ("계획정지시간", "작업시간(계획정지)", "HR"), ("오버타임시간", "작업시간(오버타임)", "HR"),
+                            ("수당", "수당", "건"), ("포장팔레트", "포장 팔레트", "EA")):
+        if v.get(key) not in (None, ""):
+            facts.append((name, None, float(v[key]), unit, ""))
+    for i in lines_of(v, "큐빙품목", "큐빙수량"):
+        facts.append(("큐빙", v.get(f"큐빙품목{i}"), float(v[f"큐빙수량{i}"]), v.get(f"큐빙단위{i}") or "",
+                      v.get(f"큐빙원문{i}") or ""))
+    return moves, [], None, facts
 
 
 def post(c, ev, v, key):
@@ -455,7 +543,7 @@ def post(c, ev, v, key):
     else:
         c.execute("UPDATE event SET no=?, date=?, party_id=?, site_id=? WHERE id=?",
                   (v.get("전표번호"), v["업무일"], cp, site, ev))
-    moves, money, settle = desired(c, v, site)
+    moves, money, settle, facts = desired(c, v, site)
     rep = _zero()
     # 가치 이동: 바뀐 줄만 지우고 더한다. 청구 정보만 고치면 재고는 그대로다
     have = {}
@@ -485,6 +573,19 @@ def post(c, ev, v, key):
         for _ in range(n - len(have.get(t, []))):
             c.execute(f"INSERT INTO money(event_id,{cols}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (ev, *t))
             rep["money_added"] += 1
+    # 기록값: 바뀐 줄만 맞춘다
+    have = {}
+    for fid, *t in c.execute("SELECT id, name, item_code, qty, unit, memo FROM fact WHERE event_id=?", (ev,)):
+        have.setdefault(tuple(t), []).append(fid)
+    want = Counter(tuple(f) for f in facts)
+    rep.setdefault("facts_added", 0)
+    for t, ids in have.items():
+        for fid in ids[:max(len(ids) - want.get(t, 0), 0)]:
+            c.execute("DELETE FROM fact WHERE id=?", (fid,))
+    for t, n in want.items():
+        for _ in range(n - len(have.get(t, []))):
+            c.execute("INSERT INTO fact(event_id,name,item_code,qty,unit,memo) VALUES (?,?,?,?,?,?)", (ev, *t))
+            rep["facts_added"] += 1
     if settle:
         for mid, total in c.execute("SELECT id, amount+vat FROM money WHERE event_id=? AND dir='AP'", (ev,)).fetchall():
             if not c.execute("SELECT 1 FROM settle WHERE money_id=? AND NOT cancelled", (mid,)).fetchone():
@@ -501,7 +602,7 @@ def detail(c, ev):
     if not e:
         return f"거래 {ev} 없음"
     kind, date, no, party, site = e
-    out = [f"거래 {ev} · {kind} · {date}" + (f" · 번호 {no}" if no else "") + f" · {party}"]
+    out = [f"거래 {ev} · {kind} · {date}" + (f" · 번호 {no}" if no else "") + (f" · {party}" if party else "")]
     if site:
         b, pj, s, ct = c.execute("SELECT pb.name, pj.name, s.name, s.contact FROM site s JOIN project pj ON pj.id=s.project_id"
                                  " JOIN party pb ON pb.id=pj.bill_party_id WHERE s.id=?", (site,)).fetchone()
@@ -512,12 +613,27 @@ def detail(c, ev):
             if json.loads(x).get("계정")]
     if acct:
         out.append(f"계정: {acct[-1]}")
-    sign = {"매입": "+", "출하": "−"}[kind]
-    for code, name, typ, qty, unit, bq, bu, owner in c.execute(
-            "SELECT m.item_code, i.name, i.type, m.qty, m.unit, m.base_qty, i.base_unit, m.owner FROM move m"
+    for code, name, typ, qty, unit, bq, bu, owner, src in c.execute(
+            "SELECT m.item_code, i.name, i.type, m.qty, m.unit, m.base_qty, i.base_unit, m.owner, m.from_loc FROM move m"
             " JOIN item i ON i.code=m.item_code WHERE m.event_id=? ORDER BY m.id", (ev,)):
         own = f" (소유 {owner})" if owner != "own" else ""
-        out.append(f"품목: {name} ({code}) {qty:g} {unit or bu} → 공장 재고 {sign}{bq:,.6g} {bu}{own}")
+        sign = "−" if src == "factory" else "+"
+        word = "원자재 차감" if kind == "생산" and src == "factory" else ("완제품" if kind == "생산" else "품목")
+        out.append(f"{word}: {name} ({code}) {qty:,.6g} {unit or bu} → 공장 재고 {sign}{bq:,.6g} {bu}{own}")
+    if kind == "생산":
+        conf = [json.loads(x) for (x,) in c.execute("SELECT confirmed FROM doc WHERE event_id=? AND status='확정'", (ev,))]
+        if conf:
+            v = conf[-1]
+            mixes = ", ".join(f"{v[f'배합{i}']} × {v[f'MIX수{i}']:g}" for i in lines_of(v, "배합", "MIX수"))
+            out.append(f"배합 근거: {mixes} (확정 시점의 RCP: " + "; ".join(
+                f"{m} " + ", ".join(f"{k.split('.')[-1]} {kg:g}" for k, kg in r.items()) for m, r in v["배합기준"].items()) + " KG/MIX)")
+        hours = {n: q for n, q in c.execute("SELECT name, qty FROM fact WHERE event_id=? AND name LIKE '작업시간%'", (ev,))}
+        if hours:
+            out.append("생산팀 작업시간: " + ", ".join(f"{n[5:-1]} {q:g}시간" for n, q in hours.items()) + " (내부 채무 산정 근거, 금액은 지급 기준 확정 후)")
+        for n, code, q, u, memo in c.execute("SELECT name, item_code, qty, unit, memo FROM fact WHERE event_id=?"
+                                             " AND name NOT LIKE '작업시간%' ORDER BY id", (ev,)):
+            what = code or f"품목 미확인({memo})"
+            out.append(f"{n}: {what + ' ' if n == '큐빙' else ''}{q:g} {u} → 재고 증감 0")
     for code, name, qty in c.execute(
             "SELECT m.item_code, i.name, m.qty FROM money m JOIN item i ON i.code=m.item_code WHERE m.event_id=?"
             " AND NOT EXISTS (SELECT 1 FROM move x WHERE x.event_id=m.event_id AND x.item_code=m.item_code)", (ev,)):
