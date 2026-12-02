@@ -118,4 +118,4 @@ class Basis(unittest.TestCase):
         s = summary(rows)
         self.assertEqual(s["2 근거 찾으러 나감"]["나간 횟수"], 1)
         self.assertEqual(s["3 보류 다시 찾기"]["다시 연 보류"], ["A: 120분 뒤 · 검색"])
-        self.assertEqual(s["1 같은 정보 다시 입력"]["지난 확정값과 같은 값을 직접 넣은 칸"], {"단가1": 1})
+        self.assertEqual(s["1 같은 정보 다시 입력"]["단서: 지난 확정값과 같은 값을 직접 넣은 칸(이번 전표에서 다시 확인할 값일 수 있음)"], {"단가1": 1})

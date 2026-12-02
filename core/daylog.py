@@ -1,4 +1,6 @@
-"""하루 업무 시험 기록 요약: 담당자 화면이 남긴 <DB>.usage.jsonl을 읽어 세 가지를 센다.
+"""하루 업무 시험 기록 요약: 담당자 화면이 남긴 <DB>.usage.jsonl을 읽어 세 가지 단서를 센다.
+자동 집계는 불편이 있었을 가능성을 찾는 단서일 뿐이다. 지난 값과 같아도 이번 전표에서 다시 확인해야 하는 값일 수 있고,
+확인표를 벗어난 것도 정상 조회일 수 있다. 반복되는 구간을 찾고 담당자 한 줄 메모로 이유를 확인한다.
 
 1. 같은 정보를 다시 입력한 곳: 저장할 때 직접 넣은 값이 같은 상대의 지난 확정 확인표에 이미 있던 칸 + 담당자 불편 기록
 2. 근거를 찾아 다른 화면으로 나간 곳: 확인표를 연 뒤 저장 전에 거래 상세·검색·월 정산으로 나간 경우
@@ -33,7 +35,7 @@ def summary(rows):
                     "칸별": dict(fields.most_common())}
     notes = [r for r in rows if r["what"] == "불편 기록"]
     again = Counter(k for r in saves for k in r.get("again", []))
-    out["1 같은 정보 다시 입력"] = {"지난 확정값과 같은 값을 직접 넣은 칸": dict(again.most_common()),
+    out["1 같은 정보 다시 입력"] = {"단서: 지난 확정값과 같은 값을 직접 넣은 칸(이번 전표에서 다시 확인할 값일 수 있음)": dict(again.most_common()),
                                "담당자 기록": [f"{r.get('here')}: {r.get('text')}" for r in notes if r["kind"] == "같은 정보를 다시 입력"]}
     # 2. 확인표 → 저장 전 다른 화면
     trips, open_key = Counter(), None
@@ -48,7 +50,7 @@ def summary(rows):
                 r["what"] == "거래 상세" and prev.get("what") == "검색" and prev.get("hits") == 1):   # 검색 결과 한 건 → 바로 상세
             trips[open_key] += 1
             detail.append(f"{open_key} → {r['what']} " + (str(r.get("event") or r.get("q") or r.get("bill") or "")))
-    out["2 근거 찾으러 나감"] = {"확인표 수": len(trips), "나간 횟수": sum(trips.values()), "경로": detail,
+    out["2 근거 찾으러 나감"] = {"주의": "단서: 저장 전 다른 화면 이동(정상 조회일 수 있음)", "확인표 수": len(trips), "나간 횟수": sum(trips.values()), "경로": detail,
                              "담당자 기록": [f"{r.get('here')}: {r.get('text')}" for r in notes if r["kind"] == "근거를 찾으러 다른 화면으로 나감"]}
     # 3. 보류 → 다시 열기
     held, back = {}, []
@@ -60,7 +62,7 @@ def summary(rows):
             via = r.get("via") or ""
             how = "첫 화면 목록" if via in ("/", "") or via.startswith("/?") else ("검색" if via.startswith("/find") else via)
             back.append(f"{r['key']}: {int((t(r) - t(h)).total_seconds() // 60)}분 뒤 · {how}")
-    out["3 보류 다시 찾기"] = {"다시 연 보류": back, "다시 열지 않은 보류": sorted(held),
+    out["3 보류 다시 찾기"] = {"주의": "단서: 오래 걸렸거나 검색으로 찾은 보류를 메모와 맞춰 본다", "다시 연 보류": back, "다시 열지 않은 보류": sorted(held),
                            "담당자 기록": [f"{r.get('here')}: {r.get('text')}" for r in notes if r["kind"] == "보류 건을 다시 찾기 어려움"]}
     out["그 밖의 기록"] = [f"[{r['kind']}] {r.get('here')}: {r.get('text')}" for r in notes
                        if r["kind"] in ("판단이 막힘", "기타")]
