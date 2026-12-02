@@ -199,14 +199,17 @@ def month_bill(c, month, bill):
         "SELECT COALESCE(pj.name,'(수요처 없음)'), COALESCE(ms.name, s.name, '(현장 없음)'), m.item_code, COALESCE(i.name,m.item_code),"
         " m.qty, m.unit_price, m.amount, m.vat, m.price_state, m.pending, COALESCE(e.no,'(송장번호 없음)'), e.date,"
         " (SELECT COALESCE(SUM(x.amount),0) FROM settle x WHERE x.money_id=m.id AND NOT x.cancelled), COALESCE(i.base_unit,''),"
-        " b.trim, b.g2b_id, b.price_vat_incl, b.state, pj.id"
+        " b.trim, b.g2b_id, b.price_vat_incl, b.state, pj.id, b.basis, m.id"
         " FROM money m JOIN event e ON e.id=m.event_id JOIN party p ON p.id=m.party_id"
         " LEFT JOIN site s ON s.id=e.site_id LEFT JOIN same_site ss ON ss.site_id=s.id LEFT JOIN site ms ON ms.id=ss.main_site_id"
         " LEFT JOIN project pj ON pj.id=s.project_id LEFT JOIN item i ON i.code=m.item_code"
         " LEFT JOIN bill_spec b ON b.money_id=m.id"
         " WHERE m.dir='AR' AND p.name=? AND substr(e.date,1,7)=? ORDER BY 1, 2, 3, e.date, e.no", (bill, month)).fetchall()
     tree, units = {}, {}
-    for demand, site, code, name, qty, price, amt, vat, state, pending, no, date, paid, unit, trim, g2b, pvi, bst, pj in rows:
+    public = set()
+    for demand, site, code, name, qty, price, amt, vat, state, pending, no, date, paid, unit, trim, g2b, pvi, bst, pj, basis, mid in rows:
+        if basis is not None:
+            public.add(no)
         node = tree.setdefault(demand, {}).setdefault(site, {}).setdefault(
             code, {"name": name, "unit": unit, "qty": 0.0, "confirmed": 0.0, "vat": 0.0, "pending": 0, "pending_ref": 0.0,
                    "invoices": [], "spec": set()})
@@ -220,7 +223,7 @@ def month_bill(c, month, bill):
             node["pending_ref"] += amt
         if no not in node["invoices"]:
             node["invoices"].append(no)
-        if trim or g2b or pvi:
+        if basis is not None:
             node["spec"].add((trim, g2b, pvi, bst))
     # 띄어쓰기만 다른 하차지: 같은 하차지로 확인되지 않았으면 묶지 않고 후보로만 알린다
     alike = {}
@@ -233,7 +236,7 @@ def month_bill(c, month, bill):
             "confirmed_total": sum(r[6] for r in ok), "confirmed_vat": sum(r[7] for r in ok),
             "pending_count": len(rows) - len(ok), "pending_ref": sum(r[6] for r in rows if r[8] != "확정"),
             "invoices": sorted({r[10] for r in rows}), "lines": len(rows), "settled": sum(r[12] for r in rows),
-            "same_site_candidates": candidates}
+            "same_site_candidates": candidates, "public_invoices": sorted(public)}
 
 
 def month_bill_text(c, month, bill):
@@ -242,6 +245,8 @@ def month_bill_text(c, month, bill):
            "수량(단위별): " + " · ".join(f"{u or '단위 없음'} {q:,.6g}" for u, q in sorted(r["units"].items())),
            f"확정 금액 소계 {r['confirmed_total']:,.0f}원 + 부가세 {r['confirmed_vat']:,.0f}원"
            + (f" · 확인 대기 {r['pending_count']}줄(참고 {r['pending_ref']:,.0f}원)" if r["pending_count"] else "")]
+    if r["public_invoices"]:
+        out.append(f"관급 송장 {len(r['public_invoices'])}건(단가 VAT 포함 → 공급가·부가세로 나눔)")
     for demand, sites in r["tree"].items():
         out.append(f"■ {demand}")
         for site, items in sites.items():

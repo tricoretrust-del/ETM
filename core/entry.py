@@ -661,6 +661,7 @@ def post(c, ev, v, key):
         for mid in ids[:max(len(ids) - want.get(t, 0), 0)]:
             if c.execute("SELECT 1 FROM settle WHERE money_id=? AND NOT cancelled", (mid,)).fetchone():
                 raise ValueError(f"완결된 돈 줄은 고칠 수 없습니다(money {mid}). 완결 취소 후 다시 확정하세요.")
+            c.execute("DELETE FROM bill_spec WHERE money_id=?", (mid,))
             c.execute("DELETE FROM money WHERE id=?", (mid,)); rep["money_removed"] += 1
     for t, n in want.items():
         for _ in range(n - len(have.get(t, []))):
@@ -668,6 +669,8 @@ def post(c, ev, v, key):
             rep["money_added"] += 1
     # 관급 청구 명세: 돈 줄(내부 SKU)마다 트림·식별번호·VAT 포함 단가. 주문 증빙이 없으면 확인 대기
     c.execute("DELETE FROM bill_spec WHERE money_id NOT IN (SELECT id FROM money)")
+    if v.get("관급") != "예":       # 관급이 아니면 청구 명세가 없다
+        c.execute("DELETE FROM bill_spec WHERE money_id IN (SELECT id FROM money WHERE event_id=?)", (ev,))
     if v["거래종류"] == "출하" and v.get("관급") == "예":
         spec = {}
         for i in lines_of(v):

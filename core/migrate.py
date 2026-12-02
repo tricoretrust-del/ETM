@@ -283,8 +283,16 @@ def ship_rows(path):
     return out
 
 
-def is_public(r):
-    return r[11] == PUBLIC_NOTE
+PUBLIC_CONFIRMED = Path(__file__).resolve().parent.parent / "docs" / "data" / "public_confirmed.json"
+
+
+def public_basis(no, r, confirmed):
+    """과거 시트 행의 관급 여부와 근거. ① 사용자 확정 송장 ② Note '조달청' ③ 그 밖은 민간(관급 근거 없음)."""
+    if no in confirmed:
+        return confirmed[no]
+    if r[11] == PUBLIC_NOTE:
+        return "Note 조달청"
+    return None
 
 
 def load_sites(L, ship_path, contacts=None):
@@ -337,7 +345,13 @@ def load_ship(L, path, site_of):
             ship_frt[r[1][:7]] += num(r[17]) or 0
     # 비용 탭이 그 달 출고 운반비의 절반 이상을 운송사별로 적었으면 그 달은 비용 탭이 운반비 채무의 기록이다
     cost_has_frt = {m for m, v in ship_frt.items() if v > 0 and L.frt_cost[m] >= v / 2}
-    last_price = {}      # (청구처, SKU) / SKU → 최근 실제 단가 (미결 단가의 참고값)
+    last_price = {}      # (관급 여부, 청구처, SKU) / (관급 여부, SKU) → 최근 실제 단가 (미결 단가의 참고값). 관급 단가는 VAT 포함이라 섞지 않는다
+    confirmed = {}       # 사용자가 관급으로 확정한 송장 → 근거
+    if PUBLIC_CONFIRMED.exists():
+        d = json.loads(PUBLIC_CONFIRMED.read_text(encoding="utf-8"))
+        confirmed = {no: f"사용자 확정({d['basis']})" for no in d["invoices"]}
+    public_bills = {r[12] for ls in by_no.values() for _, r in ls if r[11] == PUBLIC_NOTE} | \
+                   {r[12] for no_, ls in by_no.items() if no_ in confirmed for _, r in ls}
     for no, lines in sorted(by_no.items(), key=lambda kv: (kv[1][0][1][1], kv[0])):
         i0, r0 = lines[0]
         trip = {(r[12], r[13], r[14] or r[13]) for _, r in lines if r[7] != "S.FRT"}
@@ -372,20 +386,26 @@ def load_ship(L, path, site_of):
                     L.money(ev, pid, "AR", sku, amt, round(amt * 0.1), qty, price)
                 continue
             L.move(ev, sku, qty or 0, "", "factory", dest)
+            pub = public_basis(no, r, confirmed)
+            if pub is None and r[12] in public_bills:
+                L.issue(src, i, "관급 여부 미확인", f"{no} {r[12]} {sku}: 관급 청구상대인데 확정·Note 근거가 없음")
+            g = bool(pub)
             state, pending = "확정", None
             if price is None or (amt in (None, 0) and qty):
-                # 확정이 없다 → 미결. 최근 실제 단가(같은 청구처 → 같은 품목)를 참고 금액으로 둔다
-                price = last_price.get((pid, sku)) or last_price.get(sku)
+                # 확정이 없다 → 미결. 최근 실제 단가(같은 관급 여부 · 같은 청구처 → 같은 품목)를 참고 금액으로 둔다
+                price = last_price.get((g, pid, sku)) or last_price.get((g, sku))
                 amt = (qty or 0) * (price or 0)
                 state, pending = "미결", ("무상 제공 여부" if sku in MAY_BE_FREE else "단가")
             else:
-                last_price[(pid, sku)] = last_price[sku] = price
+                last_price[(g, pid, sku)] = last_price[(g, sku)] = price
                 if amt is None:
                     amt = (qty or 0) * price
-            if is_public(r):     # 관급: 단가·매출액이 VAT 포함. 공급가와 부가세로 나누고 VAT를 다시 더하지 않는다
+            if pub:     # 관급: 단가·매출액이 VAT 포함. 공급가와 부가세로 나누고 VAT를 다시 더하지 않는다
                 supply = round(amt / 1.1)
-                L.money(ev, pid, "AR", sku, supply, amt - supply, qty, round(price / 1.1, 4) if price else price,
-                        state=state, pending=pending)
+                mid = L.money(ev, pid, "AR", sku, supply, amt - supply, qty, round(price / 1.1, 4) if price else price,
+                              state=state, pending=pending)
+                L.c.execute("INSERT INTO bill_spec(money_id,trim,g2b_id,price_vat_incl,state,basis) VALUES (?,?,?,?,?,?)",
+                            (mid, None, None, price, "확인 대기", f"관급: {pub}. 트림·식별번호는 주문 증빙 확인 전"))
                 continue
             L.money(ev, pid, "AR", sku, amt, round(amt * 0.1), qty, price, state=state, pending=pending)
         fr = [(i, num(r[17])) for i, r in lines if num(r[17])]

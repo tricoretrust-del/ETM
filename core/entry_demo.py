@@ -385,6 +385,13 @@ def run_public(db_path, log=print):
                                            "식별번호2": "26077099", "주문증빙": "나라장터 주문서(시험용 가정)"})
     ok("사용자가 주문 증빙으로 명세를 채우면 확정, 재고 이동 추가 0", (0, [("GB-PRM-226-P", "26077099", 29500.0, "확정")] * 2),
        (r2["moves_added"], spec()))
+    r3 = E.confirm(c, "3.출고!3569-3571", {"관급": "아니오"})     # 관급 여부를 나중에 바로잡음
+    ok("관급 여부 정정: 재고 이동 추가·삭제 0, 청구·VAT만 정정(민간: VAT 10% 가산), 명세 없음",
+       ((0, 0), [(6018000.0, 601800.0), (501500.0, 50150.0)], 0),
+       ((r3["moves_added"], r3["moves_removed"]),
+        c.execute("SELECT amount, vat FROM money WHERE event_id=? AND dir='AR' ORDER BY id", (r["event_id"],)).fetchall(),
+        len(spec())))
+    E.confirm(c, "3.출고!3569-3571", {"관급": "예"})
     with c:                                                         # 같은 청구상대의 다음 출하
         E.receive(c, "다음 관급", source="시트", values={k: x for k, x in PUBLIC.items() if k != "관급"} | {"전표번호": "N-1"})
     ok("같은 청구상대의 다음 출하는 지난 답(관급 예)을 미리 채움", "예", E._doc(c, "다음 관급")["proposal"].get("관급"))
