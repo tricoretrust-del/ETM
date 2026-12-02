@@ -28,6 +28,8 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 SCHEMA = Path(__file__).with_name("schema.sql")
+# ETM.MAT 별칭표(MAT 탭 K:N) 스냅샷: [원문 표기, MAT 코드, 공급처 제한]. 공급처 제한이 있으면 '공급처:표기'로 저장
+MAT_ALIAS = Path(__file__).resolve().parent.parent / "docs" / "data" / "etm_mat_alias.json"
 KG = {"TON": 1000.0, "KG": 1.0}
 M3_KG = {"MAT.AGG.STD": 1450.0, "MAT.AGG.SAND": 1450.0, "MAT.AGG.PLS": 1450.0, "MAT.AGG.RCA": 1450.0}  # MAT 메모·원자재 매입가 기록
 TRUCK_KG = {"MAT.AGG.RCA": 17 * 1450.0}                          # 순환골재 1대 = 17 M3 (원자재 매입가 기록)
@@ -131,6 +133,17 @@ class Loader:
     def settle(self, mid, date, amount, method, memo=""):
         self.c.execute("INSERT INTO settle(money_id,date,amount,method,memo) VALUES (?,?,?,?,?)",
                        (mid, date, amount, method, memo))
+
+
+def load_mat_alias(L, path):
+    """ETM.MAT의 품목 별칭을 기준정보에 넣는다. 예: 성신 SDC08 → MAT.AGG.SIL4 (성신에 한정)."""
+    if not Path(path).exists():
+        return
+    for raw, code, supplier in json.loads(Path(path).read_text(encoding="utf-8")):
+        if code in L.items:
+            L.item(code, "", "", "", alias=f"{supplier}:{raw}" if supplier else raw)
+        else:
+            L.issue("ETM.MAT", None, "별칭의 품목 코드 없음", f"{raw} → {code}")
 
 
 def base_items(L, sku_path):
@@ -415,6 +428,7 @@ def migrate(src_dir, db_path):
             contacts[(k["bill"], k["demand"], re.sub(r"\s", "", k["addr"]))] = phone(k["phone"])
     with conn:
         base_items(L, src / "sku.json")
+        load_mat_alias(L, MAT_ALIAS)
         load_cost(L, src / "cost.json")
         site_of = load_sites(L, src / "ship.json", contacts)
         load_ship(L, src / "ship.json", site_of)

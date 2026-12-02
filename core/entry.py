@@ -292,11 +292,23 @@ def _raw_for(raw, key):
     return raw.get(key, raw.get(alias.get(key, ""), None))
 
 
+def apply_changes(c, base, changes):
+    """확정값 = 기준값 + 바뀐 칸. 품목을 바꾸고 단가는 그대로 두었으면, 이전 품목의 미확정 단가 제안을 지우고
+    새 품목에 근거(같은 상대·품목의 직전 확정 단가)가 있을 때만 다시 제안한다."""
+    final = dict(base)
+    final.update(changes or {})
+    for i in lines_of(final):
+        code = final.get(f"품목{i}")
+        if f"품목{i}" in (changes or {}) and code != base.get(f"품목{i}") and f"단가{i}" not in changes:
+            cp = counterparty(final) if final.get("거래종류") in REQUIRED else None
+            final[f"단가{i}"] = last_price(c, cp, code) if code and cp else None
+    return final
+
+
 def table(c, key, changes=None):
     """확인표: 칸 | 원문값 | 제안값 | 확정값. 바꾼 칸은 *, 비어 있는 핵심값은 ! 로 표시한다."""
     d = _doc(c, key)
-    final = dict(d["confirmed"] or d["proposal"])
-    final.update(changes or {})
+    final = apply_changes(c, d["confirmed"] or d["proposal"], changes)
     keys = list(dict.fromkeys(list(d["proposal"]) + list(final)))
     show = lambda v: "" if v is None else (f"{v:,.0f}" if isinstance(v, float) and v.is_integer() and abs(v) >= 1000 else str(v))
     missing = set(missing_keys(final))
@@ -345,8 +357,7 @@ def confirm(c, key, changes=None, link_event=None, hold=None):
             c.execute("UPDATE doc SET status='확정', hold_reason=NULL, event_id=?, confirmed=? WHERE id=?",
                       (link_event, json.dumps(d["confirmed"] or d["proposal"], ensure_ascii=False), d["id"]))
             return {"status": "확정", "event_id": link_event, "linked": True, **_zero()}
-        final = dict(d["confirmed"] or d["proposal"])
-        final.update(changes or {})
+        final = apply_changes(c, d["confirmed"] or d["proposal"], changes)
         miss = missing_keys(final)
         c.execute("UPDATE doc SET confirmed=? WHERE id=?", (json.dumps(final, ensure_ascii=False), d["id"]))
         if miss:
