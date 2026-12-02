@@ -259,3 +259,32 @@ def month_bill_text(c, month, bill):
     for d, names in r["same_site_candidates"]:
         out.append(f"※ {d}: 띄어쓰기만 다른 현장 {len(names)}개({' / '.join(names)}). 같은 하차지로 확인되면 묶는다.")
     return "\n".join(out)
+
+
+def stock_basis(c, code):
+    """공장 재고의 계산 근거. 기초 보유량(opening)·실사 조정(adjust) 기록이 없으면 '이관 계산 잔고'이고 실제 보유량은 미확정이다.
+    반환: {계산잔고, 확정, 기초, 입고, 생산, 반납, 출하, 소모, 기타}"""
+    r = {"기초": 0.0, "입고": 0.0, "생산": 0.0, "반납": 0.0, "출하": 0.0, "소모": 0.0, "기타": 0.0}
+    for fr, to, q in c.execute("SELECT from_loc, to_loc, SUM(base_qty) FROM move WHERE item_code=? AND base_qty IS NOT NULL"
+                               " AND (from_loc='factory' OR to_loc='factory') GROUP BY 1, 2", (code,)):
+        if to == "factory":
+            k = ("기초" if fr in ("opening", "adjust") else "입고" if fr.startswith("supplier:") else
+                 "생산" if fr == "production" else "반납" if fr.startswith("site:") else "기타")
+            r[k] += q
+        else:
+            k = ("기초" if to == "adjust" else "출하" if to.startswith("site:") else "소모" if to == "consumed" else "기타")
+            r[k] += -q if k == "기초" else q
+    r["계산잔고"] = r["기초"] + r["입고"] + r["생산"] + r["반납"] - r["출하"] - r["소모"] - r["기타"]
+    r["확정"] = bool(c.execute("SELECT 1 FROM move WHERE item_code=? AND (from_loc IN ('opening','adjust') OR to_loc='adjust')",
+                               (code,)).fetchone())
+    return r
+
+
+def stock_text(c, code, unit=""):
+    b = stock_basis(c, code)
+    n = lambda x: f"{x:,.0f}" if abs(x) >= 1000 else f"{x:,.6g}"
+    parts = " · ".join(f"{k} {n(b[k])}" for k in ("기초", "입고", "생산", "반납", "출하", "소모", "기타") if b[k] or k == "기초").replace("기초", "기초·조정", 1)
+    if b["확정"]:
+        return f"{code}: 공장 재고 {n(b['계산잔고'])} {unit} ({parts})"
+    return (f"{code}: 이관 계산 잔고 {n(b['계산잔고'])} {unit} — 실제 보유량 미확정(기초 보유량·실사 기록 없음). {parts}."
+            " 기초 보유량과 입고·출하·반납을 대조해야 실제 잔고를 안다")

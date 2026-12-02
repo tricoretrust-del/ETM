@@ -14,11 +14,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
 
 from . import entry
-from .queries import month_bill, stock
+from .queries import month_bill, stock_text
 
 NUM = re.compile(r"^(수량|단가|MIX수|투입수량|큐빙수량|KPP실출하|송장팔레트|결제금액|가동시간|비가동시간|계획정지시간|오버타임시간|수당|포장팔레트)\d*$")
 LOCKED = re.compile(r"^(배합기준|배합없음|원문품목\d+|연결후보\d+|분류근거\d+|품목\d+_확인|계정후보)$")
 DB = None
+LOG = None          # 하루 업무 시험 기록(JSON 줄). 기본: <DB>.usage.jsonl
+NOTE_KINDS = ("같은 정보를 다시 입력", "근거를 찾으러 다른 화면으로 나감", "보류 건을 다시 찾기 어려움", "판단이 막힘", "기타")
+
+
+def log(what, **kw):
+    """담당자 화면에서 일어난 일을 시간순으로 남긴다(장부와 별개, 시험 분석용)."""
+    if not LOG:
+        return
+    with open(LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"t": datetime.now().isoformat(timespec="seconds"), "what": what, **kw}, ensure_ascii=False) + "\n")
 
 CSS = """
 :root{--bg:#f7f7f5;--fg:#1d1d1b;--mut:#6b6b66;--line:#dcdcd6;--card:#fff;--acc:#1f5fbf;--warn:#a35a00;--bad:#b3261e;--ok:#2e7d32;--chg:#fff4d6}
@@ -53,13 +63,17 @@ def val(x):
     return str(x)
 
 
-def page(title, body, msg=None):
+def page(title, body, msg=None, here=""):
     m = f'<div class="box ok">{esc(msg)}</div>' if msg else ""
+    kinds = "".join(f"<option>{k}</option>" for k in NOTE_KINDS)
+    note = (f"<section class='mut'><form method='post' action='/note' class='row'><input type='hidden' name='here' value='{esc(here)}'>"
+            f"<label>불편 기록<select name='kind'>{kinds}</select></label><label>무엇을·왜<input type='text' name='text'></label>"
+            f"<span><button class='sec'>남기기</button></span></form></section>") if LOG else ""
     return f"""<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{esc(title)}</title><style>{CSS}</style></head><body>
 <header><b>ETM</b><a href="/">새 거래 · 확인 대기</a><a href="/month">월 정산</a>
 <form action="/find" style="display:flex;gap:6px;flex:1;min-width:220px"><input type="text" name="q" placeholder="송장·전표번호 검색"><button>찾기</button></form></header>
-<main>{m}{body}</main></body></html>"""
+<main>{m}{body}{note}</main></body></html>"""
 
 
 def conn():
@@ -93,8 +107,10 @@ def home(q):
 <form method="post" action="/receive" class="mut">또는 증빙 없이 직접 입력: {kinds}</form></section>
 <section><h2>확인 대기 · 보류 ({len(wait)})</h2>
 <table><thead><tr><th>증빙</th><th>종류</th><th>업무일</th><th>출처</th><th>상태</th></tr></thead><tbody>{rows}</tbody></table>
-<p class="mut">저장 후 남은 확인: {' · '.join(f'{k} {n:,}' for k, n in after.items())}</p></section>"""
-    return page("ETM", body, q.get("msg"))
+<p class="mut">저장 후 남은 확인: {' · '.join(f'{k} {n:,}' for k, n in after.items())}</p>
+<p class="mut">{esc(stock_text(c, "PLT.KPP", "EA")) if entry.item_row(c, "PLT.KPP") else ""}</p></section>"""
+    log("첫 화면", waiting=len(wait))
+    return page("ETM", body, q.get("msg"), "home")
 
 
 def receive(form):
@@ -115,6 +131,7 @@ def receive(form):
             if not (form.get("dex") or "").strip():
                 return redirect("/?msg=" + quote("DEX 결과가 비어 있습니다"))
             entry.receive(c, key, form["dex"].strip(), "DEX v0.3")
+    log("받기", key=key, kind=form.get("kind") or "DEX", chars=len(form.get("dex") or ""))
     return redirect("/doc?key=" + quote(key))
 
 
@@ -122,6 +139,7 @@ def doc(q):
     c = conn()
     key = q["key"]
     t = entry.sheet(c, key)
+    log("확인표 열기", key=key, status=t["doc"]["status"], via=q.get("_via"), same=[e for e, _ in t["same"]], missing=t["missing"])
     d, final = t["doc"], t["final"]
     st = {"확정": "ok", "보류": "bad"}.get(d["status"], "")
     head = (f"<h2>확인표 · {esc(key)}</h2><p class='mut'>{esc(d['source'])} · <span class='{st}'>{esc(d['status'])}</span>"
@@ -160,7 +178,7 @@ def doc(q):
 <span><input type="text" name="hold" placeholder="보류 사유"></span><button class="sec" name="action" value="hold">보류</button></p>
 </form></section>
 <section><h2>ETM이 한 대조 · 확인되지 않은 것</h2><ul>{checks}</ul></section>"""
-    return page("확인표 " + key, body, q.get("msg"))
+    return page("확인표 " + key, body, q.get("msg"), "doc:" + key)
 
 
 def parse_cell(k, s):
@@ -181,9 +199,11 @@ def doc_post(form):
     act = form.get("action", "save")
     if act == "hold":
         entry.confirm(c, key, hold=form.get("hold") or "담당자 보류")
+        log("보류", key=key, reason=form.get("hold"))
         return redirect("/?msg=" + quote(f"{key} 보류"))
     if act.startswith("link:"):
         r = entry.confirm(c, key, link_event=int(act[5:]))
+        log("증빙만 연결", key=key, event=r["event_id"])
         return redirect(f"/event?id={r['event_id']}&msg=" + quote("증빙만 연결했습니다. 장부 변경 0"))
     t = entry.sheet(c, key)
     cur = t["final"]
@@ -194,9 +214,13 @@ def doc_post(form):
         k = name[2:]
         if s.strip() != val(cur.get(k)).strip():
             changes[k] = parse_cell(k, s)
+    again = repeated(c, t["final"], changes)
     try:
         r = entry.confirm(c, key, changes)
+        log("저장", key=key, status=r["status"], event=r.get("event_id"), changed=sorted(changes), again=again,
+            hold=r.get("hold"))
     except ValueError as e:
+        log("저장 실패", key=key, error=str(e))
         return redirect(f"/doc?key={quote(key)}&msg=" + quote(f"저장하지 못했습니다: {e}"))
     if r["status"] != "확정":
         return redirect(f"/doc?key={quote(key)}&msg=" + quote(f"보류됨 — {r.get('hold')}"))
@@ -218,8 +242,7 @@ def event(q):
     dl = "".join(f"<li><a href='/doc?key={quote(k)}'>{esc(k)}</a> · {esc(s)} · {esc(st)}</li>" for k, s, st in docs) \
         or "<li class='mut'>확인표 없음(시트 이관 기록)</li>"
     items = [r[0] for r in c.execute("SELECT DISTINCT item_code FROM move WHERE event_id=?", (ev,))]
-    stk = "".join(f"<li>{esc(code)}: 지금 공장 재고 {stock(c, code).get(code, 0):,.6g} {esc(entry.item_row(c, code)[3])}</li>"
-                  for code in items)
+    stk = "".join(f"<li>{esc(stock_text(c, code, entry.item_row(c, code)[3]))}</li>" for code in items)
     opn = []
     for d, word in (("AP", "줄 돈(미결 채무)"), ("AR", "받을 돈(미결 채권)")):
         n, tot = c.execute(
@@ -233,7 +256,8 @@ def event(q):
 <section><h2>증빙</h2><ul>{dl}</ul>
 <form method="post" action="/correct"><input type="hidden" name="id" value="{ev}">
 <button class="sec">이 거래 정정하기 (확인표 열기)</button> <span class="mut">바꾼 칸만 반영합니다. 빈칸으로 둔 KPP 실출하는 기존 이동을 유지합니다.</span></form></section>"""
-    return page(f"거래 {ev}", body, q.get("msg"))
+    log("거래 상세", event=ev, via=q.get("_via"))
+    return page(f"거래 {ev}", body, q.get("msg"), f"event:{ev}")
 
 
 def correct(form):
@@ -263,6 +287,7 @@ def find(q):
                    f"<td>{esc(p)}</td><td class='mut'>{esc(src)}</td></tr>" for e, k, d, no, p, src in rows)
     body += "".join(f"<tr><td><a href='/doc?key={quote(k)}'>확인표</a></td><td colspan=4>{esc(k)}</td><td>{esc(st)}</td></tr>"
                     for k, st in docs)
+    log("검색", q=s, hits=len(rows) + len(docs), via=q.get("_via"))
     if len(rows) == 1 and not docs:
         return redirect(f"/event?id={rows[0][0]}")
     return page("검색", f"<section><h2>‘{esc(s)}’ 검색 결과 {len(rows) + len(docs)}건</h2><table><thead><tr><th>거래</th><th>종류</th>"
@@ -279,6 +304,7 @@ def month(q):
     if not (m and b):
         return page("월 정산", form)
     r = month_bill(c, m, b)
+    log("월 정산", month=m, bill=b, via=q.get("_via"))
     evs = {no: e for no, e in c.execute("SELECT e.no, e.id FROM event e JOIN party p ON p.id=e.party_id WHERE p.name=?"
                                          " AND substr(e.date,1,7)=? AND e.kind='출하'", (b, m))}
     link = lambda no: f"<a href='/event?id={evs[no]}'>{esc(no)}</a>" if no in evs else esc(no)
@@ -304,6 +330,26 @@ def month(q):
     return page("월 정산", body)
 
 
+def note(form):
+    log("불편 기록", kind=form.get("kind"), text=form.get("text"), here=form.get("here"))
+    here = form.get("here") or ""
+    back = ("/doc?key=" + quote(here[4:])) if here.startswith("doc:") else (f"/event?id={here[6:]}" if here.startswith("event:") else "/")
+    return redirect(back + ("&" if "?" in back else "?") + "msg=" + quote("기록했습니다"))
+
+
+def repeated(c, v, changes):
+    """담당자가 직접 넣은 값 중 같은 상대의 지난 확정 확인표에 이미 있던 값(= ETM이 미리 채울 수 있었던 입력)."""
+    kind, cp = v.get("거래종류"), entry.counterparty(v) if v.get("거래종류") in ("매입", "출하") else None
+    if not cp:
+        return []
+    for (x,) in c.execute("SELECT confirmed FROM doc WHERE status='확정' AND confirmed IS NOT NULL ORDER BY id DESC"):
+        u = json.loads(x)
+        if u.get("거래종류") == kind and entry.counterparty(u) == cp:
+            return sorted(k for k, x in changes.items() if x not in (None, "") and u.get(k) == x
+                          and not re.match(r"^(업무일|전표번호|수량\d+)$", k))
+    return []
+
+
 # -- 서버 ---------------------------------------------------------------------------
 class Redirect(Exception):
     pass
@@ -314,7 +360,7 @@ def redirect(url):
 
 
 ROUTES = {("GET", "/"): home, ("GET", "/doc"): doc, ("GET", "/event"): event, ("GET", "/find"): find, ("GET", "/month"): month,
-          ("POST", "/receive"): receive, ("POST", "/doc"): doc_post, ("POST", "/correct"): correct}
+          ("POST", "/receive"): receive, ("POST", "/doc"): doc_post, ("POST", "/correct"): correct, ("POST", "/note"): note}
 
 
 class H(BaseHTTPRequestHandler):
@@ -322,6 +368,8 @@ class H(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         if method == "GET":
             args = {k: v[0] for k, v in parse_qs(u.query).items()}
+            ref = urlparse(self.headers.get("Referer") or "")
+            args["_via"] = ref.path + (("?" + ref.query) if ref.query else "") if ref.path else None
         else:
             n = int(self.headers.get("Content-Length") or 0)
             args = {k: v[0] for k, v in parse_qs(self.rfile.read(n).decode(), keep_blank_values=True).items()}
@@ -363,8 +411,11 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="ETM 담당자 화면")
     ap.add_argument("--db", required=True)
     ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--log", default=None, help="하루 업무 시험 기록 파일 (기본 <DB>.usage.jsonl, 'off'면 남기지 않음)")
     a = ap.parse_args(argv)
+    global LOG
     DB = a.db
+    LOG = None if a.log == "off" else (a.log or a.db + ".usage.jsonl")
     conn().close()
     print(f"ETM 화면: http://127.0.0.1:{a.port}/")
     ThreadingHTTPServer(("127.0.0.1", a.port), H).serve_forever()

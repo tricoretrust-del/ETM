@@ -88,3 +88,34 @@ class Screen(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Basis(unittest.TestCase):
+    def test_stock_without_opening_is_migration_balance(self):
+        from core.queries import stock_basis, stock_text
+        c = E.connect(os.path.join(tempfile.mkdtemp(), "t.db"))
+        D.seed(c)
+        with c:
+            E.post(c, None, dict(D.PUBLIC, 관급="예"), "3.출고!3569")     # KPP 13개 출하, 반입·기초 기록 없음
+        b = stock_basis(c, "PLT.KPP")
+        self.assertEqual((b["계산잔고"], b["출하"], b["확정"]), (-13, 13, False))
+        self.assertIn("이관 계산 잔고 -13 EA — 실제 보유량 미확정", stock_text(c, "PLT.KPP", "EA"))
+        with c:
+            c.execute("INSERT INTO event(date,kind,source) VALUES ('2026-01-01','조정','실사')")
+            c.execute("INSERT INTO move(event_id,item_code,qty,unit,base_qty,from_loc,to_loc,owner)"
+                      " VALUES (last_insert_rowid(),'PLT.KPP',20,'EA',20,'opening','factory','KPP')")
+        self.assertTrue(stock_text(c, "PLT.KPP", "EA").startswith("PLT.KPP: 공장 재고 7 EA"))
+
+    def test_day_log_summary(self):
+        from core.daylog import summary
+        rows = [{"t": "2026-12-03T09:00:00", "what": "확인표 열기", "key": "A", "status": "확인 대기", "via": "/"},
+                {"t": "2026-12-03T09:01:00", "what": "검색", "q": "x", "hits": 1, "via": "/doc?key=A"},
+                {"t": "2026-12-03T09:01:00", "what": "거래 상세", "event": 5, "via": "/doc?key=A"},
+                {"t": "2026-12-03T09:02:00", "what": "보류", "key": "A", "reason": "r"},
+                {"t": "2026-12-03T09:02:00", "what": "확인표 열기", "key": "A", "status": "보류", "via": "/doc?key=A"},
+                {"t": "2026-12-03T11:02:00", "what": "확인표 열기", "key": "A", "status": "보류", "via": "/find?q=A"},
+                {"t": "2026-12-03T11:03:00", "what": "저장", "key": "A", "status": "확정", "changed": ["단가1"], "again": ["단가1"]}]
+        s = summary(rows)
+        self.assertEqual(s["2 근거 찾으러 나감"]["나간 횟수"], 1)
+        self.assertEqual(s["3 보류 다시 찾기"]["다시 연 보류"], ["A: 120분 뒤 · 검색"])
+        self.assertEqual(s["1 같은 정보 다시 입력"]["지난 확정값과 같은 값을 직접 넣은 칸"], {"단가1": 1})
