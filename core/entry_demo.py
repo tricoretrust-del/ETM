@@ -200,6 +200,7 @@ def run(db_path, log=print):
        (r4d["moves_added"], r4d["moves_removed"], mv().get("MAT.CEM.OPC")))
     c.close()
     checks += run_overlap(str(db_path) + ".overlap", log)
+    checks += run_repeat(str(db_path) + ".repeat", log)
     return checks
 
 
@@ -256,6 +257,59 @@ def main(argv=None):
     bad = [x for x in checks if not x[4]]
     print(f"\n{len(checks) - len(bad)}/{len(checks)} 통과")
     return 1 if bad else 0
+
+
+
+def run_repeat(db_path, log=print):
+    """반례: 같은 날 같은 SKU를 같은 수량으로 두 번 따로 생산했다(P.PV.226N.GRY 530㎡ × 2).
+    날짜·SKU·수량은 후보를 찾는 데만 쓰고, 같은 생산인지는 원천 행 확인으로 정한다. 근거가 없으면 확인 대기."""
+    checks = []
+    ok = lambda what, exp, act: checks.append(("반복 생산", what, exp, act, exp == act))
+    rcp = json.loads((FIX / "rcp_2026-12-02.json").read_text(encoding="utf-8"))
+    day = json.loads((FIX / "workday_G26.08.13.json").read_text(encoding="utf-8"))
+    raw, prop = W.parse_workday(day["values"])
+    two = dict(prop, 원문품목2=prop["원문품목1"] + " (2회차)", 품목2="P.PV.226N.GRY", 수량2=530, 단위2="M2")
+
+    def fresh(name, sheet_rows):
+        Path(name).unlink(missing_ok=True)
+        c = E.connect(name)
+        seed(c)
+        with c:
+            for src in sheet_rows:
+                ev = c.execute("INSERT INTO event(date,kind,source) VALUES ('2026-08-13','생산',?)", (src,)).lastrowid
+                c.execute("INSERT INTO move(event_id,item_code,qty,unit,base_qty,from_loc,to_loc) VALUES"
+                          " (?,'P.PV.226N.GRY',530,'',530,'production','factory')", (ev,))
+            W.load_recipe(c, rcp["values"], source=rcp["source"])
+            E.receive(c, "작업일보", None, "작업일보", two, raw)
+        return c
+    st = lambda c, code: c.execute("SELECT COALESCE(SUM(CASE WHEN to_loc='factory' THEN base_qty ELSE -base_qty END),0)"
+                                   " FROM move WHERE item_code=?", (code,)).fetchone()[0]
+
+    # A. 시트에는 1건(588행), 작업일보에는 530㎡ 두 줄
+    c = fresh(db_path + ".a", ["4.생산매입!588"])
+    r = E.confirm(c, "작업일보")
+    ok("A 시트 1건·작업일보 2줄: 근거 없이 확정", ("확정", 0, 530.0, 0.0),
+       (r["status"], r["moves_added"], st(c, "P.PV.226N.GRY"), st(c, "MAT.CEM.OPC")))
+    ok("A 확인 대기 항목 수(완제품 2 + 원자재 4)", 6, len(r.get("확인 대기", [])))
+    r = E.confirm(c, "작업일보", {"연결1": "4.생산매입!588", "연결2": "별도"})
+    log(E.detail(c, r["event_id"]))
+    ok("A 1회차=588행 연결, 2회차=별도 → 완제품", 1060.0, st(c, "P.PV.226N.GRY"))
+    ok("A 원자재 차감(한 번)", (-9680.0, -6120.0), (st(c, "MAT.CEM.OPC"), st(c, "MAT.AGG.SIL4")))
+    r = E.confirm(c, "작업일보")
+    ok("A 다시 확정 추가 반영", 0, r["moves_added"] + r["covers_added"])
+    c.close()
+
+    # B. 시트에도 2건(588·589행), 작업일보 2줄
+    c = fresh(db_path + ".b", ["4.생산매입!588", "4.생산매입!589"])
+    r = E.confirm(c, "작업일보")
+    ok("B 시트 2건·작업일보 2줄: 근거 없이 확정", (0, 1060.0), (r["moves_added"], st(c, "P.PV.226N.GRY")))
+    r = E.confirm(c, "작업일보", {"연결1": "4.생산매입!588", "연결2": "4.생산매입!589"})
+    ok("B 두 줄 모두 원천 행에 연결 → 완제품 추가 0", (1060.0, 2),
+       (st(c, "P.PV.226N.GRY"), c.execute("SELECT COUNT(*) FROM covered WHERE state='연결' AND item_code='P.PV.226N.GRY'").fetchone()[0]))
+    r = E.confirm(c, "작업일보", {"연결2": "4.생산매입!588"})      # 이미 1회차가 쓴 행을 또 지정
+    ok("B 같은 원천 행을 두 줄에 지정하면 확인 대기", True, any("588" in w for w in r.get("확인 대기", [])))
+    c.close()
+    return checks
 
 
 if __name__ == "__main__":

@@ -512,20 +512,35 @@ def production(c, v, ev=None):
     작업시간·큐빙·포장 팔레트는 기록값(재고·돈 변화 없음)."""
     moves, facts, covers = [], [], []
     day = v["업무일"]
-    for i in lines_of(v):
+    used, hold = set(), False
+    lines = list(lines_of(v))
+    for i in lines:
         code, qty, unit = v[f"품목{i}"], float(v[f"수량{i}"]), v.get(f"단위{i}")
         ensure_item(c, code, v.get(f"원문품목{i}"))
         bq = base_qty(c, code, qty, unit)
-        # 같은 생산이 시트(4.생산매입)로 이미 들어왔으면 그 거래에 연결하고 완제품을 다시 늘리지 않는다
-        found = other_source(c, "생산", day, ev, code, "in")
-        same = [f for f in found if abs((f[2] or 0) - bq) < 1e-6]
-        if same:
-            covers.append((code, bq, same[0][0], "연결", f"{same[0][1]}에 이미 반영"))
-        elif found:
-            covers.append((code, bq, found[0][0], "확인 대기",
-                           f"수량 충돌: {found[0][1]} {found[0][2]:g} / 작업일보 {bq:g}"))
-        else:
+        # 같은 날 다른 출처(시트 4.생산매입)의 같은 품목 생산은 대조 후보다. 날짜·품목·수량만으로는 같은 생산이라고 단정하지 않는다
+        found = [f for f in other_source(c, "생산", day, ev, code, "in") if f[0] not in used]
+        choice = v.get(f"연결{i}")          # 사용자 확인: 원천 행(예: '4.생산매입!588') 또는 '별도'
+        twins = [j for j in lines if v.get(f"품목{j}") == code and not v.get(f"연결{j}")]
+        if choice == "별도" or (not choice and not found):
             moves.append((code, qty, unit or "", bq, "production", "factory", "own"))
+        elif choice:
+            hit = [f for f in found if f[1] == choice]
+            if hit and abs((hit[0][2] or 0) - bq) < 1e-6:
+                used.add(hit[0][0])
+                covers.append((code, bq, hit[0][0], "연결", f"{choice}에 이미 반영(사용자 확인)"))
+            else:
+                hold = True
+                covers.append((code, bq, hit[0][0] if hit else None, "확인 대기",
+                               f"지정한 원천 {choice}: " + ("수량 다름" if hit else "후보에 없음")))
+        elif len(found) == 1 and len(twins) == 1 and abs((found[0][2] or 0) - bq) < 1e-6:
+            used.add(found[0][0])     # 같은 날 같은 품목이 양쪽에 하나씩만 있고 수량이 같다: 유일한 대응
+            covers.append((code, bq, found[0][0], "연결", f"{found[0][1]}에 이미 반영(유일 후보)"))
+        else:
+            hold = True
+            covers.append((code, bq, found[0][0], "확인 대기",
+                           f"같은 날 같은 품목: 시트 {len(found)}건({', '.join(f'{f[1]} {f[2]:g}' for f in found)}) / "
+                           f"작업일보 {len(twins)}줄. 같은 생산인지 확인 필요(연결{i}=원천 행 또는 별도)"))
     use = Counter()
     for i in lines_of(v, "배합", "MIX수"):
         n = float(v[f"MIX수{i}"])
@@ -537,6 +552,9 @@ def production(c, v, ev=None):
         use[code] += base_qty(c, code, float(v[f"투입수량{i}"]), v.get(f"투입단위{i}")) or 0
     for code, kg in sorted(use.items()):
         kg = round(kg, 6)
+        if hold:      # 완제품 대조가 끝나지 않으면 그 생산 범위의 원자재 차감도 보류한다
+            covers.append((code, kg, None, "확인 대기", "완제품 대조 확인 대기 중이라 차감 보류"))
+            continue
         # 같은 날 시트(2.비용 원가용 등)로 들어온 차감과 대조: 같으면 연결, 없으면 누락이므로 한 번 추가, 다르면 확인 대기
         found = other_source(c, "사용", day, ev, code, "out")
         have = sum(f[2] or 0 for f in found)
