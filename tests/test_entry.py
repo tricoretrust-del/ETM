@@ -38,6 +38,13 @@ class Entry(unittest.TestCase):
         self.assertEqual(E.find_item(c, "SDC08", "성신"), "MAT.AGG.SIL4")
         self.assertIsNone(E.find_item(c, "SDC08", "BMC"))       # 다른 공급처면 확인
 
+    def test_confirmed_name_is_remembered(self):
+        D.run(self.db, log=lambda *_: None)
+        c = E.connect(self.db)
+        # 지마켓 벽시계를 한 번 확정했으므로 같은 원문은 다음부터 바로 채워진다
+        self.assertEqual(E.find_item(c, "와이드 무소음 벽시계", "지마켓"), "SUB.벽시계")
+        self.assertEqual(E.find_item(c, "와이마 무소음 벽시계 사무실 거실 교실 인테리어 국산 원형", "지마켓"), "SUB.벽시계")
+
 
 if __name__ == "__main__":
     unittest.main()

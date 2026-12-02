@@ -100,6 +100,17 @@ def ensure_item(c, code, name):
         raise ValueError(f"기준정보에 없는 품목 코드: {code}")
 
 
+def remember_alias(c, code, raw, party):
+    """사용자가 확정한 원문 품명을 그 상대에 한정한 별칭으로 기억한다. 다음 같은 원문은 바로 채워진다."""
+    if not raw or not party or raw == code:
+        return
+    al = json.loads(c.execute("SELECT aliases FROM item WHERE code=?", (code,)).fetchone()[0] or "[]")
+    key = f"{party}:{raw}"
+    if key not in al:
+        al.append(key)
+        c.execute("UPDATE item SET aliases=? WHERE code=?", (json.dumps(al, ensure_ascii=False), code))
+
+
 def find_item(c, raw, supplier=None):
     """원문 품명 → 품목 코드. 공급처 한정 별칭('성신:SDC08')을 먼저 본다. 후보가 없거나 여럿이면 None(확인)."""
     if not raw:
@@ -350,6 +361,8 @@ def confirm(c, key, changes=None, link_event=None, hold=None):
             if miss:
                 raise ValueError("핵심값 미확정: " + ", ".join(miss))
         ev, rep = post(c, ev, final, key)
+        for i in lines_of(final):      # DEX가 판독한 원문 품명도 기억한다(다음 판독에 같은 표기로 나온다)
+            remember_alias(c, final[f"품목{i}"], d["proposal"].get(f"원문품목{i}"), counterparty(final))
         c.execute("UPDATE doc SET status='확정', hold_reason=NULL, event_id=? WHERE id=?", (ev, d["id"]))
         return {"status": "확정", "event_id": ev, **rep}
 
@@ -393,6 +406,7 @@ def desired(c, v, site):
     for i in lines_of(v):
         code, qty, unit, price = v[f"품목{i}"], float(v[f"수량{i}"]), v.get(f"단위{i}"), v.get(f"단가{i}")
         ensure_item(c, code, v.get(f"원문품목{i}"))
+        remember_alias(c, code, v.get(f"원문품목{i}"), counterparty(v))
         typ = item_row(c, code)[2]
         stocked = typ not in ("SUB", "CHG", "S")             # 부자재·용역·비용은 재고 이동 없음
         if kind == "매입":
