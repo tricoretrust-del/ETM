@@ -199,6 +199,49 @@ def run(db_path, log=print):
     ok("생산", "RCP 변경 후 재확정: 확정 당시 배합 유지", (0, 0, -9680.0),
        (r4d["moves_added"], r4d["moves_removed"], mv().get("MAT.CEM.OPC")))
     c.close()
+    checks += run_overlap(str(db_path) + ".overlap", log)
+    return checks
+
+
+def run_overlap(db_path, log=print):
+    """이관 DB처럼 같은 날 시트 기록이 이미 있을 때: 같은 생산은 두 출처를 연결해 한 번만 센다."""
+    Path(db_path).unlink(missing_ok=True)
+    c = E.connect(db_path)
+    seed(c)
+    checks = []
+    ok = lambda what, exp, act: checks.append(("이관 중복", what, exp, act, exp == act))
+    rcp = json.loads((FIX / "rcp_2026-12-02.json").read_text(encoding="utf-8"))
+    day = json.loads((FIX / "workday_G26.08.13.json").read_text(encoding="utf-8"))
+    with c:
+        c.execute("INSERT OR IGNORE INTO item(code,name,type,base_unit) VALUES ('P.PV.228N.GRY','인조화강 228T.보통 그레이','P','M2')")
+        sheet = lambda src, kind, code, q, frm, to: c.execute(
+            "INSERT INTO move(event_id,item_code,qty,unit,base_qty,from_loc,to_loc) VALUES (?,?,?,?,?,?,?)",
+            (c.execute("INSERT INTO event(date,kind,source) VALUES ('2026-08-13',?,?)", (kind, src)).lastrowid,
+             code, q, "", q, frm, to))
+        sheet("4.생산매입!588", "생산", "P.PV.226N.GRY", 530, "production", "factory")      # 이관 DB와 같은 행
+        sheet("시험: 같은 날 별도 생산", "생산", "P.PV.228N.GRY", 100, "production", "factory")
+        sheet("시험: 2.비용 원가용 OPC", "사용", "MAT.CEM.OPC", 9680, "factory", "consumed")    # 같은 차감
+        sheet("시험: 2.비용 원가용 모래", "사용", "MAT.AGG.SAND", 13000, "factory", "consumed")  # 수량이 다름
+        W.load_recipe(c, rcp["values"], source=rcp["source"])
+        raw, prop = W.parse_workday(day["values"])
+        E.receive(c, "작업일보 G26.08.13", None, "작업일보", prop, raw)
+    r = E.confirm(c, "작업일보 G26.08.13")
+    log(E.detail(c, r["event_id"]))
+    st = lambda code: c.execute("SELECT COALESCE(SUM(CASE WHEN to_loc='factory' THEN base_qty ELSE -base_qty END),0)"
+                                " FROM move WHERE item_code=?", (code,)).fetchone()[0]
+    cov = {code: st_ for code, st_ in c.execute("SELECT item_code, state FROM covered WHERE event_id=?", (r["event_id"],))}
+    ok("완제품 226N 재고(시트 530 + 작업일보 추가 0)", 530.0, st("P.PV.226N.GRY"))
+    ok("작업일보 완제품 추가 이동", 0, c.execute("SELECT COUNT(*) FROM move WHERE event_id=? AND to_loc='factory'",
+                                           (r["event_id"],)).fetchone()[0])
+    ok("같은 날 별도 생산 228N 유지", 100.0, st("P.PV.228N.GRY"))
+    ok("연결 상태(완제품·OPC·모래)", ("연결", "연결", "확인 대기"),
+       (cov.get("P.PV.226N.GRY"), cov.get("MAT.CEM.OPC"), cov.get("MAT.AGG.SAND")))
+    ok("원자재 재고(OPC 한 번, 모래는 시트값만, 누락된 순환골재·규사#4 한 번 추가)",
+       (-9680.0, -13000.0, -33604.0, -6120.0),
+       tuple(st(k) for k in ("MAT.CEM.OPC", "MAT.AGG.SAND", "MAT.AGG.RCA", "MAT.AGG.SIL4")))
+    r2 = E.confirm(c, "작업일보 G26.08.13")
+    ok("다시 확정 시 추가 반영", 0, r2["moves_added"] + r2["covers_added"] + r2["facts_added"])
+    c.close()
     return checks
 
 

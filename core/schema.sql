@@ -98,6 +98,16 @@ CREATE TABLE fact (                 -- 재고·돈을 바꾸지 않는 사건의
     memo TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE covered (              -- 같은 가치 이동이 다른 출처(시트 이관 등)의 거래에 이미 들어 있음: 두 출처를 연결하고 한 번만 센다
+    id INTEGER PRIMARY KEY,
+    event_id INTEGER NOT NULL REFERENCES event(id),      -- 이번 거래 (예: 작업일보 생산)
+    item_code TEXT NOT NULL,
+    qty REAL,                       -- 이번 거래가 뜻하는 기본 단위 수량
+    by_event_id INTEGER REFERENCES event(id),            -- 이미 반영한 거래 (예: 4.생산매입 행)
+    state TEXT NOT NULL CHECK (state IN ('연결','확인 대기')),   -- 연결 = 추가 반영 없음, 확인 대기 = 수량 충돌로 반영 보류
+    memo TEXT NOT NULL DEFAULT ''
+);
+
 -- 증빙과 확인표 (기록 단계) -------------------------------------------------------
 CREATE TABLE doc (                  -- 증빙 1건: DEX 원문·직접입력·시트 행. 확인표(원문·제안·확정)를 함께 둔다
     id INTEGER PRIMARY KEY,

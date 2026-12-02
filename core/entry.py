@@ -50,7 +50,7 @@ def connect(db_path):
         c.executescript(SCHEMA.read_text(encoding="utf-8"))
     else:      # 이전 구조의 DB(이관 DB 등): 증빙·기록값 표와 배합 적용 시작일을 더한다
         ddl = SCHEMA.read_text(encoding="utf-8")
-        part = ddl[ddl.index("CREATE TABLE fact"):ddl.index("-- 이관 시험 기록")]
+        part = ddl[ddl.index("CREATE TABLE fact"):ddl.index("-- 이관 시험 기록")]  # fact, covered, doc
         c.executescript(part.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "))
         cols = [r[1] for r in c.execute("PRAGMA table_info(recipe)")]
         for col in ("valid_from", "source"):
@@ -384,24 +384,15 @@ def confirm(c, key, changes=None, link_event=None, hold=None):
             miss = missing_keys(final)
             if miss:
                 raise ValueError("핵심값 미확정: " + ", ".join(miss))
-        warn = overlap(c, final, ev)
         ev, rep = post(c, ev, final, key)
-        if warn:
-            rep["주의"] = warn
+        wait = [f"{code} {memo}" for code, memo in c.execute(
+            "SELECT item_code, memo FROM covered WHERE event_id=? AND state='확인 대기'", (ev,))]
+        if wait:
+            rep["확인 대기"] = wait
         for i in lines_of(final):      # DEX가 판독한 원문 품명도 기억한다(다음 판독에 같은 표기로 나온다)
             remember_alias(c, final[f"품목{i}"], d["proposal"].get(f"원문품목{i}"), counterparty(final))
         c.execute("UPDATE doc SET status='확정', hold_reason=NULL, event_id=? WHERE id=?", (ev, d["id"]))
         return {"status": "확정", "event_id": ev, **rep}
-
-
-def overlap(c, v, ev=None):
-    """생산: 같은 날 다른 원천(시트 이관의 4.생산매입·2.비용 원가용)으로 들어온 생산·사용 기록. 같은 생산을 두 번 셀 위험."""
-    if v.get("거래종류") != "생산":
-        return []
-    return [f"{src} {kind} {code} {qty:g}{unit}" for src, kind, code, qty, unit in c.execute(
-        "SELECT e.source, e.kind, m.item_code, m.qty, m.unit FROM event e JOIN move m ON m.event_id=e.id"
-        " WHERE e.date=? AND e.kind IN ('생산','사용') AND e.id<>? AND e.source NOT IN (SELECT doc_key FROM doc)",
-        (v["업무일"], ev or -1))]
 
 
 def recipe_on(c, mix, date):
@@ -439,7 +430,7 @@ def _event_values(c, ev, except_doc):
 
 
 def _zero():
-    return {"moves_added": 0, "moves_removed": 0, "money_added": 0, "money_removed": 0, "settle_added": 0, "facts_added": 0}
+    return {"moves_added": 0, "moves_removed": 0, "money_added": 0, "money_removed": 0, "settle_added": 0, "facts_added": 0, "covers_added": 0}
 
 
 def counterparty(v):
@@ -466,10 +457,10 @@ def base_qty(c, code, qty, unit):
     return qty * f if f else None
 
 
-def desired(c, v, site):
+def desired(c, v, site, ev=None):
     """확정값이 뜻하는 가치 이동과 돈, 기록값."""
     if v["거래종류"] == "생산":
-        return production(c, v)
+        return production(c, v, ev)
     moves, money, settle = [], [], None
     kind, cp = v["거래종류"], party_id(c, counterparty(v), "지급상대" if v["거래종류"] == "매입" else "채무자")
     for i in lines_of(v):
@@ -500,17 +491,41 @@ def desired(c, v, site):
         moves.append(("PLT.KPP", float(v["KPP실출하"]), "EA", float(v["KPP실출하"]), "factory", f"site:{site}", "KPP"))
     if kind == "매입" and v.get("지급상태") == "완료":
         settle = (v.get("결제일") or v["업무일"], v.get("결제수단"))
-    return moves, money, settle, []
+    return moves, money, settle, [], []
 
 
-def production(c, v):
+def other_source(c, kind, date, ev, item, direction):
+    """같은 날 다른 출처(확인표를 거치지 않은 시트 이관 등)로 들어온 같은 품목의 가치 이동. 다른 거래가 이미 연결한 것은 뺀다.
+    반환: [(거래 id, 출처, 기본 단위 수량)]"""
+    to_f = direction == "in"
+    return c.execute(
+        "SELECT e.id, e.source, SUM(m.base_qty) FROM event e JOIN move m ON m.event_id=e.id"
+        " WHERE e.kind=? AND e.date=? AND e.id<>? AND m.item_code=? AND " +
+        ("m.to_loc='factory'" if to_f else "m.from_loc='factory'") +
+        " AND e.source NOT IN (SELECT doc_key FROM doc)"
+        " AND NOT EXISTS (SELECT 1 FROM covered x WHERE x.by_event_id=e.id AND x.item_code=m.item_code AND x.event_id<>?)"
+        " GROUP BY e.id ORDER BY e.id", (kind, date, ev or -1, item, ev or -1)).fetchall()
+
+
+def production(c, v, ev=None):
     """생산 1건: 완제품 증가(성형량), 배합 × MIX 수만큼 원자재 차감, 직접 투입 원자재 차감.
     작업시간·큐빙·포장 팔레트는 기록값(재고·돈 변화 없음)."""
-    moves, facts = [], []
+    moves, facts, covers = [], [], []
+    day = v["업무일"]
     for i in lines_of(v):
         code, qty, unit = v[f"품목{i}"], float(v[f"수량{i}"]), v.get(f"단위{i}")
         ensure_item(c, code, v.get(f"원문품목{i}"))
-        moves.append((code, qty, unit or "", base_qty(c, code, qty, unit), "production", "factory", "own"))
+        bq = base_qty(c, code, qty, unit)
+        # 같은 생산이 시트(4.생산매입)로 이미 들어왔으면 그 거래에 연결하고 완제품을 다시 늘리지 않는다
+        found = other_source(c, "생산", day, ev, code, "in")
+        same = [f for f in found if abs((f[2] or 0) - bq) < 1e-6]
+        if same:
+            covers.append((code, bq, same[0][0], "연결", f"{same[0][1]}에 이미 반영"))
+        elif found:
+            covers.append((code, bq, found[0][0], "확인 대기",
+                           f"수량 충돌: {found[0][1]} {found[0][2]:g} / 작업일보 {bq:g}"))
+        else:
+            moves.append((code, qty, unit or "", bq, "production", "factory", "own"))
     use = Counter()
     for i in lines_of(v, "배합", "MIX수"):
         n = float(v[f"MIX수{i}"])
@@ -521,7 +536,17 @@ def production(c, v):
         ensure_item(c, code, v.get(f"투입원문{i}"))
         use[code] += base_qty(c, code, float(v[f"투입수량{i}"]), v.get(f"투입단위{i}")) or 0
     for code, kg in sorted(use.items()):
-        moves.append((code, round(kg, 6), "KG", round(kg, 6), "factory", "consumed", "own"))
+        kg = round(kg, 6)
+        # 같은 날 시트(2.비용 원가용 등)로 들어온 차감과 대조: 같으면 연결, 없으면 누락이므로 한 번 추가, 다르면 확인 대기
+        found = other_source(c, "사용", day, ev, code, "out")
+        have = sum(f[2] or 0 for f in found)
+        srcs = ", ".join(f[1] for f in found)
+        if not found:
+            moves.append((code, kg, "KG", kg, "factory", "consumed", "own"))
+        elif abs(have - kg) <= max(0.005 * kg, 0.5):
+            covers.append((code, kg, found[0][0], "연결", f"{srcs}에 이미 반영"))
+        else:
+            covers.append((code, kg, found[0][0], "확인 대기", f"수량 충돌: {srcs} {have:g}KG / 작업일보 {kg:g}KG"))
     for key, name, unit in (("가동시간", "작업시간(가동)", "HR"), ("비가동시간", "작업시간(비가동)", "HR"),
                             ("계획정지시간", "작업시간(계획정지)", "HR"), ("오버타임시간", "작업시간(오버타임)", "HR"),
                             ("수당", "수당", "건"), ("포장팔레트", "포장 팔레트", "EA")):
@@ -530,7 +555,7 @@ def production(c, v):
     for i in lines_of(v, "큐빙품목", "큐빙수량"):
         facts.append(("큐빙", v.get(f"큐빙품목{i}"), float(v[f"큐빙수량{i}"]), v.get(f"큐빙단위{i}") or "",
                       v.get(f"큐빙원문{i}") or ""))
-    return moves, [], None, facts
+    return moves, [], None, facts, covers
 
 
 def post(c, ev, v, key):
@@ -543,7 +568,7 @@ def post(c, ev, v, key):
     else:
         c.execute("UPDATE event SET no=?, date=?, party_id=?, site_id=? WHERE id=?",
                   (v.get("전표번호"), v["업무일"], cp, site, ev))
-    moves, money, settle, facts = desired(c, v, site)
+    moves, money, settle, facts, covers = desired(c, v, site, ev)
     rep = _zero()
     # 가치 이동: 바뀐 줄만 지우고 더한다. 청구 정보만 고치면 재고는 그대로다
     have = {}
@@ -586,6 +611,18 @@ def post(c, ev, v, key):
         for _ in range(n - len(have.get(t, []))):
             c.execute("INSERT INTO fact(event_id,name,item_code,qty,unit,memo) VALUES (?,?,?,?,?,?)", (ev, *t))
             rep["facts_added"] += 1
+    # 다른 출처 연결: 바뀐 줄만 맞춘다
+    have = {}
+    for cid, *t in c.execute("SELECT id, item_code, qty, by_event_id, state, memo FROM covered WHERE event_id=?", (ev,)):
+        have.setdefault(tuple(t), []).append(cid)
+    want = Counter(tuple(x) for x in covers)
+    for t, ids in have.items():
+        for cid in ids[:max(len(ids) - want.get(t, 0), 0)]:
+            c.execute("DELETE FROM covered WHERE id=?", (cid,))
+    for t, n in want.items():
+        for _ in range(n - len(have.get(t, []))):
+            c.execute("INSERT INTO covered(event_id,item_code,qty,by_event_id,state,memo) VALUES (?,?,?,?,?,?)", (ev, *t))
+            rep["covers_added"] += 1
     if settle:
         for mid, total in c.execute("SELECT id, amount+vat FROM money WHERE event_id=? AND dir='AP'", (ev,)).fetchall():
             if not c.execute("SELECT 1 FROM settle WHERE money_id=? AND NOT cancelled", (mid,)).fetchone():
@@ -620,6 +657,11 @@ def detail(c, ev):
         sign = "−" if src == "factory" else "+"
         word = "원자재 차감" if kind == "생산" and src == "factory" else ("완제품" if kind == "생산" else "품목")
         out.append(f"{word}: {name} ({code}) {qty:,.6g} {unit or bu} → 공장 재고 {sign}{bq:,.6g} {bu}{own}")
+    for code, name, q, st, memo in c.execute(
+            "SELECT x.item_code, i.name, x.qty, x.state, x.memo FROM covered x JOIN item i ON i.code=x.item_code"
+            " WHERE x.event_id=? ORDER BY x.id", (ev,)):
+        tail = "추가 반영 0" if st == "연결" else "반영 보류(확인 대기)"
+        out.append(f"{'완제품' if q and item_row(c, code)[2] != 'MAT' else '원자재'}: {name} ({code}) {q:,.6g} → {memo}, {tail}")
     if kind == "생산":
         conf = [json.loads(x) for (x,) in c.execute("SELECT confirmed FROM doc WHERE event_id=? AND status='확정'", (ev,))]
         if conf:
