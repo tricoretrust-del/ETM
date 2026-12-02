@@ -57,10 +57,10 @@ SITE = "평택시 송탄로 170 (롯데캐슬아파트)"
 SHEET = {
     "3.출고!3561-3562": {"거래종류": "출하", "업무일": "2026-11-10", "전표번호": "20261110-01", "청구상대": "반석건업",
                          "수요처": "수지씨엔에스", "현장": SITE, "차량": "1824", "품목1": "P.ILP.I80N.RED", "수량1": 169,
-                         "단위1": "M2", "단가1": 7300, "송장팔레트": 13, "KPP실출하": None, "청구예정일": "2026-12-31"},
+                         "단위1": "M2", "단가1": 7300, "송장팔레트": 13, "KPP실출하": None, "청구예정일": "2026-12-31", "관급": "아니오"},
     "3.출고!3563-3564": {"거래종류": "출하", "업무일": "2026-11-10", "전표번호": "20261110-02", "청구상대": "반석건업",
                          "수요처": "수지씨엔에스", "현장": SITE, "차량": "7107", "품목1": "P.ILP.I80N.GRY", "수량1": 169,
-                         "단위1": "M2", "단가1": 7300, "송장팔레트": 13, "KPP실출하": None, "청구예정일": "2026-12-31"},
+                         "단위1": "M2", "단가1": 7300, "송장팔레트": 13, "KPP실출하": None, "청구예정일": "2026-12-31", "관급": "아니오"},
 }
 
 
@@ -343,7 +343,7 @@ def run_repeat(db_path, log=print):
 
 # GEO.통합관리.ETM.최신.xlsx 3.출고 3569~3571행 (Note '조달청' = 관급 직납, 단가 VAT 포함)
 PUBLIC = {"거래종류": "출하", "업무일": "2026-11-11", "전표번호": "20261111-02", "청구상대": "대전광역시", "수요처": "금성백조",
-          "현장": "대전광역시 유성구 성북동 731-12", "차량": "5006", "단가기준": "VAT 포함",
+          "현장": "대전광역시 유성구 성북동 731-12", "차량": "5006",
           "품목1": "P.PV.226P.GRY", "수량1": 204, "단위1": "M2", "단가1": 29500,
           "품목2": "C.PV.126P.GRY", "수량2": 17, "단위2": "M2", "단가2": 29500,     # 126T 마감용 반쪽 블록: 대응 226T와 같은 단가
           "KPP실출하": 13, "청구예정일": "2026-12-31"}
@@ -360,8 +360,11 @@ def run_public(db_path, log=print):
     ok = lambda what, exp, act: checks.append(("관급", what, exp, act, exp == act))
     with c:
         E.receive(c, "3.출고!3569-3571", source="시트", values=dict(PUBLIC))
-    log(E.table(c, "3.출고!3569-3571"))
-    r = E.confirm(c, "3.출고!3569-3571")
+    r0 = E.confirm(c, "3.출고!3569-3571")                         # 관급 여부를 아직 답하지 않았다
+    ok("관급 여부를 묻는다(답 전에는 보류, 장부 반영 0)", ("보류", True, 0),
+       (r0["status"], "관급" in r0["hold"], c.execute("SELECT COUNT(*) FROM move").fetchone()[0]))
+    log(E.table(c, "3.출고!3569-3571", {"관급": "예"}))
+    r = E.confirm(c, "3.출고!3569-3571", {"관급": "예"})          # 사용자 답: 관급
     log(E.detail(c, r["event_id"]))
     st = lambda code: c.execute("SELECT COALESCE(SUM(CASE WHEN to_loc='factory' THEN base_qty ELSE -base_qty END),0)"
                                 " FROM move WHERE item_code=?", (code,)).fetchone()[0]
@@ -372,17 +375,19 @@ def run_public(db_path, log=print):
     ok("공급가·부가세(VAT 포함 6,018,000 / 501,500을 나눔, 다시 더하지 않음)",
        [(5470909.0, 547091.0), (455909.0, 45591.0)],
        c.execute("SELECT amount, vat FROM money WHERE event_id=? AND dir='AR' ORDER BY id", (r["event_id"],)).fetchall())
-    spec = c.execute("SELECT b.trim, b.g2b_id, b.price_vat_incl, b.state FROM bill_spec b JOIN money m ON m.id=b.money_id"
-                     " WHERE m.event_id=? ORDER BY m.id", (r["event_id"],)).fetchall()
-    ok("청구 명세(주문 증빙 없음): 126T도 대응 226T 트림, 확인 대기",
-       [("GB-PRM-226-P", "26077099", 29500.0, "확인 대기")] * 2, spec)
+    spec = lambda: c.execute("SELECT b.trim, b.g2b_id, b.price_vat_incl, b.state FROM bill_spec b JOIN money m ON m.id=b.money_id"
+                             " WHERE m.event_id=? ORDER BY m.id", (r["event_id"],)).fetchall()
+    ok("청구 명세: 주문 증빙 전에는 빈칸·확인 대기", [(None, None, 29500.0, "확인 대기")] * 2, spec())
     mb = month_bill(c, "2026-11", "반석건업")
     ok("반석건업 월 정산에 없음 / 대전광역시 월 정산에 있음", (False, True),
        ("20261111-02" in mb["invoices"], "20261111-02" in month_bill(c, "2026-11", "대전광역시")["invoices"]))
-    r2 = E.confirm(c, "3.출고!3569-3571", {"주문증빙": "나라장터 주문서(시험용 가정)"})
-    ok("주문 증빙을 연결하면 명세 확정, 재고 이동 추가 0", (0, ["확정", "확정"]),
-       (r2["moves_added"], [x for (x,) in c.execute("SELECT b.state FROM bill_spec b JOIN money m ON m.id=b.money_id"
-                                                      " WHERE m.event_id=? ORDER BY m.id", (r["event_id"],))]))
+    r2 = E.confirm(c, "3.출고!3569-3571", {"청구트림1": "GB-PRM-226-P", "식별번호1": "26077099", "청구트림2": "GB-PRM-226-P",
+                                           "식별번호2": "26077099", "주문증빙": "나라장터 주문서(시험용 가정)"})
+    ok("사용자가 주문 증빙으로 명세를 채우면 확정, 재고 이동 추가 0", (0, [("GB-PRM-226-P", "26077099", 29500.0, "확정")] * 2),
+       (r2["moves_added"], spec()))
+    with c:                                                         # 같은 청구상대의 다음 출하
+        E.receive(c, "다음 관급", source="시트", values={k: x for k, x in PUBLIC.items() if k != "관급"} | {"전표번호": "N-1"})
+    ok("같은 청구상대의 다음 출하는 지난 답(관급 예)을 미리 채움", "예", E._doc(c, "다음 관급")["proposal"].get("관급"))
     c.close()
     return checks
 

@@ -31,15 +31,13 @@ from collections import Counter
 from pathlib import Path
 
 SCHEMA = Path(__file__).with_name("schema.sql")
-MAS_MODEL = Path(__file__).resolve().parent.parent / "docs" / "data" / "etm_mas_model.json"
-PUBLIC_BILL = re.compile(r"(특별시|광역시|특별자치|조달청|[도시군구]$)")     # 지자체 채무자 = 관급 (RBK-35)
 
 KIND = {"원자재 매입": "매입", "부자재·소모품 매입": "매입", "임대물품 입고": "매입", "서비스 매입": "매입", "출하": "출하"}
 UNIT = {"톤": "TON", "TON": "TON", "m2": "M2", "M2": "M2", "㎡": "M2", "m3": "M3", "M3": "M3", "EA": "EA", "개": "EA",
         "포": "BAG", "BAG": "BAG", "Bag": "BAG", "톤백": "BAG"}
 CARD_DEFAULT = {"지마켓": ("NH기업카드", "완료")}          # 사용자 확정: 지마켓 구매 기본값
 # 확인표의 핵심값. 비어 있으면 해당 장부 반영을 보류한다
-REQUIRED = {"매입": ["업무일", "지급상대"], "출하": ["업무일", "청구상대", "수요처", "현장"], "생산": ["업무일", "전표번호"]}
+REQUIRED = {"매입": ["업무일", "지급상대"], "출하": ["업무일", "청구상대", "수요처", "현장", "관급"], "생산": ["업무일", "전표번호"]}
 LINE_KEYS = ("품목", "수량", "단위", "단가")
 
 
@@ -236,8 +234,8 @@ def propose(c, raw):
         p["송장팔레트"] = raw.get("송장팔레트") or (float(raw["팔레트"]) if str(raw.get("팔레트", "")).isdigit() else None)
         p["KPP실출하"] = None                      # 송장의 팔레트 수는 포장 예상. 상차 후 실수량으로 확인
         p["청구예정일"] = month_end_next(p["업무일"]) if p["업무일"] else None
-        if p["청구상대"] and PUBLIC_BILL.search(p["청구상대"]):
-            p["단가기준"] = "VAT 포함"            # 관급 단가는 VAT 포함
+        p["관급"] = last_answer(c, "관급", p["청구상대"])   # 관급 여부는 사용자에게 묻는다. 같은 청구상대의 지난 답이 있으면 미리 채운다
+        ask_public(p)
         counter = p["청구상대"]
     else:
         counter = party
@@ -269,8 +267,9 @@ def receive(c, doc_key, raw_text=None, source="DEX v0.3", values=None, raw_value
         raw_v, prop = (raw_values if raw_values is not None else values), dict(values)
         if prop.get("거래종류") == "생산":
             prefill_candidates(c, prop)
-        if prop.get("거래종류") == "출하" and prop.get("단가기준") == "VAT 포함":
-            prefill_public(c, prop)
+        if prop.get("거래종류") == "출하":
+            prop.setdefault("관급", last_answer(c, "관급", prop.get("청구상대")))
+            ask_public(prop)
         raw_text = raw_text or json.dumps(values, ensure_ascii=False)
     else:
         raw_v = parse_dex(raw_text)
@@ -318,6 +317,8 @@ def apply_changes(c, base, changes):
         if f"품목{i}" in (changes or {}) and code != base.get(f"품목{i}") and f"단가{i}" not in changes:
             cp = counterparty(final) if final.get("거래종류") in REQUIRED else None
             final[f"단가{i}"] = last_price(c, cp, code) if code and cp else None
+    if final.get("거래종류") == "출하":
+        ask_public(final)
     return final
 
 
@@ -404,25 +405,24 @@ def confirm(c, key, changes=None, link_event=None, hold=None):
         return {"status": "확정", "event_id": ev, **rep}
 
 
-def public_model(code, price):
-    """관급 청구 명세 후보: 내부 SKU의 규격(226T·228T, 투수 P/보통 N)과 VAT 포함 단가가 단가표(ETM.MAS 모델명)의 한 줄과 맞으면 그 트림·식별번호.
-    126T·128T 마감용 반쪽 블록은 대응 226T·228T의 트림과 단가를 쓴다."""
-    m = re.search(r"\.([12])(2[68])([NP])\.", code or "")
-    if not m or not MAS_MODEL.exists():
+def last_answer(c, key, bill):
+    """같은 청구상대로 사용자가 지난번에 확정한 답(예: 관급 여부). 없으면 None — 확인표에서 묻는다."""
+    if not bill:
         return None
-    size, base = f"2{m.group(2)}T", m.group(3)
-    hits = [x for x in json.loads(MAS_MODEL.read_text(encoding="utf-8"))["models"]
-            if x["size"] == size and x["base"] == base and abs(x["price_vat_incl"] - float(price or 0)) < 0.5]
-    return hits[0] if len(hits) == 1 else None
+    for (x,) in c.execute("SELECT confirmed FROM doc WHERE status='확정' AND confirmed IS NOT NULL ORDER BY id DESC"):
+        v = json.loads(x)
+        if v.get("거래종류") == "출하" and v.get("청구상대") == bill and v.get(key):
+            return v[key]
+    return None
 
 
-def prefill_public(c, v):
-    """관급 출하: 청구 트림·나라장터 식별번호 후보를 단가표에서 채운다. 주문 증빙이 없으면 확정하지 않는다."""
-    for i in lines_of(v):
-        hit = public_model(v.get(f"품목{i}"), v.get(f"단가{i}"))
-        v.setdefault(f"청구트림{i}", hit["trim"] if hit else None)
-        v.setdefault(f"식별번호{i}", hit["g2b_id"] if hit else None)
-    v.setdefault("주문증빙", None)
+def ask_public(v):
+    """관급이면 확인표에 청구 명세 칸(트림·나라장터 식별번호·주문 증빙)을 빈칸으로 연다. 값은 사용자가 주문 증빙을 보고 채운다."""
+    if v.get("관급") == "예":
+        for i in lines_of(v):
+            v.setdefault(f"청구트림{i}", None)
+            v.setdefault(f"식별번호{i}", None)
+        v.setdefault("주문증빙", None)
 
 
 def prefill_candidates(c, v, ev=None):
@@ -530,7 +530,7 @@ def desired(c, v, site, ev=None):
             if code == "PLT.KPP":
                 continue
             state, pending = ("확정", None) if price is not None else ("미결", "단가")
-            if v.get("단가기준") == "VAT 포함" and price is not None:   # 관급: VAT를 다시 더하지 않는다
+            if v.get("관급") == "예" and price is not None:   # 관급 단가는 VAT 포함: VAT를 다시 더하지 않는다
                 total = round(qty * float(price))
                 amt = round(total / 1.1)
                 money.append((cp, "AR", code, qty, round(float(price) / 1.1, 4), state, pending, amt, total - amt,
@@ -668,7 +668,7 @@ def post(c, ev, v, key):
             rep["money_added"] += 1
     # 관급 청구 명세: 돈 줄(내부 SKU)마다 트림·식별번호·VAT 포함 단가. 주문 증빙이 없으면 확인 대기
     c.execute("DELETE FROM bill_spec WHERE money_id NOT IN (SELECT id FROM money)")
-    if v["거래종류"] == "출하" and v.get("단가기준") == "VAT 포함":
+    if v["거래종류"] == "출하" and v.get("관급") == "예":
         spec = {}
         for i in lines_of(v):
             spec.setdefault(v[f"품목{i}"], []).append(i)
@@ -679,7 +679,7 @@ def post(c, ev, v, key):
             trim, g2b = v.get(f"청구트림{i}"), v.get(f"식별번호{i}")
             proof = v.get("주문증빙")
             st = "확정" if proof and trim and g2b else "확인 대기"
-            basis = f"주문 증빙 {proof}" if proof else "단가표(ETM.MAS 모델명) 후보, 주문 증빙 없음"
+            basis = f"주문 증빙 {proof}" if proof else "주문 증빙 없음"
             c.execute("INSERT OR REPLACE INTO bill_spec(money_id,trim,g2b_id,price_vat_incl,state,basis) VALUES (?,?,?,?,?,?)",
                       (mid, trim, g2b, v.get(f"단가{i}"), st, basis))
     # 기록값: 바뀐 줄만 맞춘다
